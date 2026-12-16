@@ -15,8 +15,10 @@ pub mod config;
 pub mod git;
 pub mod giturl;
 pub mod inventory;
+pub mod par;
 pub mod paths;
 pub mod scan;
+pub mod status;
 
 #[cfg(test)]
 pub(crate) mod testrepo;

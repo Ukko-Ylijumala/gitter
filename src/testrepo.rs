@@ -8,7 +8,11 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
+    sync::atomic::{AtomicUsize, Ordering},
 };
+
+/// How many commits the tests have made, for telling them apart.
+static COMMITS: AtomicUsize = AtomicUsize::new(0);
 
 /// A repository in a directory of the test's.
 pub(crate) struct TestRepo {
@@ -32,10 +36,27 @@ impl TestRepo {
         self.git(&["remote", "add", name, url]);
     }
 
-    /// An empty commit by the author given.
+    /// A bare repository at `path`, to be a remote of others.
+    pub(crate) fn bare(path: &Path) -> Self {
+        fs::create_dir_all(path).unwrap();
+        let repo = Self { path: path.to_path_buf() };
+        repo.git(&["init", "-q", "--bare", "-b", "main"]);
+        repo
+    }
+
+    /// One more empty commit on the branch checked out, by nobody in particular.
+    pub(crate) fn work(&self) {
+        self.commit("Alice Example", "alice@example.com");
+    }
+
+    /**
+    An empty commit by the author given. Each has a message of its own:
+    two alike made within a second on the same parent would be one commit.
+    */
     pub(crate) fn commit(&self, name: &str, email: &str) {
         let (name, email) = (format!("user.name={name}"), format!("user.email={email}"));
-        self.git(&["-c", &name, "-c", &email, "-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "a commit"]);
+        let message: String = format!("commit {}", COMMITS.fetch_add(1, Ordering::Relaxed));
+        self.git(&["-c", &name, "-c", &email, "-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", &message]);
     }
 
     pub(crate) fn git(&self, args: &[&str]) {

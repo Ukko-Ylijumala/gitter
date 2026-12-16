@@ -30,6 +30,21 @@ pub enum Cmd {
         all: bool,
     },
 
+    /// Show where each project stands against its remotes, as of the last fetch.
+    Status {
+        /// Also the projects that are hidden or skipped.
+        #[arg(short, long)]
+        all: bool,
+
+        /// A row for every branch kept in sync, not only the one checked out.
+        #[arg(short, long)]
+        branches: bool,
+
+        /// Exit with status 2 if anything is uncommitted, stashed or out of sync.
+        #[arg(long)]
+        check: bool,
+    },
+
     /// Find repositories and print them as projects for the configuration file.
     Scan {
         /// The directories to look under.

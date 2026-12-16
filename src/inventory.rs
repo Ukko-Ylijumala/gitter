@@ -88,6 +88,23 @@ impl Checkout {
     }
 }
 
+/**
+What is done with the remote `name` of `project` for a branch that follows
+`upstream`: what the configuration says, and without a word from it, the
+remote the branch follows (or the only one of `all` there is) is synced
+and any other is a mirror.
+*/
+pub fn role_of(project: &Project, name: &str, upstream: Option<&str>, all: &[&str]) -> Role {
+    if let Some(role) = project.remote.get(name) {
+        return *role;
+    }
+    let followed: Option<&str> = upstream.filter(|upstream| all.contains(upstream)).or(match all {
+        [only] => Some(only),
+        _ => None,
+    });
+    if followed == Some(name) { Role::Sync } else { Role::Mirror }
+}
+
 /// What `project` is on this machine.
 pub fn survey<'a>(config: &Config, project: &'a Project) -> Item<'a> {
     if !project.path.exists() {
@@ -99,16 +116,9 @@ pub fn survey<'a>(config: &Config, project: &'a Project) -> Item<'a> {
     };
     let branch: Option<String> = git::current_branch(&project.path);
 
-    /*
-    The remote that is synced unless the configuration says otherwise: the
-    one the branch checked out follows, or the only one there is. Any other
-    is a mirror.
-    */
-    let followed: Option<String> = branch
-        .as_deref()
-        .and_then(|branch| git::upstream_remote(&project.path, branch))
-        .filter(|name| found.iter().any(|remote| remote.name == *name))
-        .or_else(|| (found.len() == 1).then(|| found[0].name.clone()));
+    let names: Vec<&str> = found.iter().map(|remote| remote.name.as_str()).collect();
+    let upstream: Option<String> = branch.as_deref().and_then(|branch| git::upstream_remote(&project.path, branch));
+    let roles: Vec<Role> = names.iter().map(|name| role_of(project, name, upstream.as_deref(), &names)).collect();
 
     let warnings: Vec<String> = project
         .remote
@@ -119,14 +129,8 @@ pub fn survey<'a>(config: &Config, project: &'a Project) -> Item<'a> {
 
     let remotes: Vec<RemoteInfo> = found
         .into_iter()
-        .map(|Remote { name, url }| {
-            let role: Role = match project.remote.get(&name) {
-                Some(role) => *role,
-                None if followed.as_deref() == Some(name.as_str()) => Role::Sync,
-                None => Role::Mirror,
-            };
-            RemoteInfo { place: Place::of(&url, config), name, url, role }
-        })
+        .zip(roles)
+        .map(|(Remote { name, url }, role)| RemoteInfo { place: Place::of(&url, config), name, url, role })
         .collect();
     Item { project, checkout: Checkout::Ready { branch, remotes }, warnings }
 }

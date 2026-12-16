@@ -4,9 +4,9 @@ Keeps many git projects in sync with each of their remotes, for someone
 who works on more than one machine and uses the remotes to carry the work
 between them.
 
-**Status: early.** The configuration, the inventory of projects and the
-`scan` / `add` / `list` commands are there. The sync engine and the TUI
-are not yet.
+**Status: early.** The configuration, the inventory of projects, their
+status as of the last fetch, and the `status` / `list` / `scan` / `add`
+commands are there. Fetching, syncing and the TUI are not yet.
 
 ## Configuration
 
@@ -59,10 +59,37 @@ skip = true                     # not wanted on this machine
 ## Commands
 
 ```
+gitter status [--all] [--branches] [--check]
 gitter list [--all]
 gitter scan DIR... [--owner NAME]... [--author TEXT]... [--depth N]
 gitter add [DIR] [--name NAME] [--group GROUP] [--hidden]
 ```
+
+`status` shows where each project stands, a row a project: the branch
+checked out against each remote, under the host the remote is on, and
+what is in the work tree.
+
+```
+project | branch | local               | forge | work         | fetched  | last commit
+--------+--------+---------------------+-------+--------------+----------+------------
+foo     | main   | clean               | ok    | ↑12 (mirror) | 2 h ago  | 3 h ago
+bar     | topic  | 3 changed, +1 br    | ↑2    | -            | 2 h ago  | 5 min ago
+baz     | main   | 1 stashed           | ↑1↓4  | -            | 9 d ago  | 9 d ago
+qux     | new    | clean               | absent| -            | never    | 1 d ago
+```
+
+- `ok` in sync, `↑n` commits to push, `↓n` to fast-forward, `↑n↓m`
+  diverged, `absent` the remote has no such branch, `-` no remote there.
+- `local`: paths changed or untracked, stashes, a rebase or merge under
+  way, and `+n br`: other branches that are not where the remote they
+  are synced with is. `--branches` gives each of those a row of its own.
+- The branches kept in sync are those that follow a remote, or the ones
+  the configuration names; the branch checked out always is.
+- A remote's side is what the last fetch left: `status` asks no remote,
+  and `fetched` says how old its answer is.
+- `--check` exits with status 2 if any project has work its synced
+  remotes lack: changes, stashes, or a branch not in sync. A mirror that
+  lags is not counted.
 
 `scan` prints `[project.*]` tables for the repositories under the
 directories that the configuration does not have yet, so its output can

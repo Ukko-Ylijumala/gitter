@@ -77,6 +77,21 @@ pub fn upstream_remote(dir: &Path, branch: &str) -> Option<String> {
     git(dir, &["config", "--get", &format!("branch.{branch}.remote")]).ok().filter(|remote| !remote.is_empty())
 }
 
+/// The repository's own directory (`.git`, or wherever a work tree keeps it).
+pub fn git_dir(dir: &Path) -> Result<PathBuf> {
+    git(dir, &["rev-parse", "--absolute-git-dir"]).map(PathBuf::from)
+}
+
+/// How many commits `ours` has that `theirs` lacks, and the other way around.
+pub fn ahead_behind(dir: &Path, ours: &str, theirs: &str) -> Result<(u32, u32)> {
+    let counted: String = git(dir, &["rev-list", "--left-right", "--count", &format!("{ours}...{theirs}")])?;
+    let both = || -> Option<(u32, u32)> {
+        let (ahead, behind) = counted.split_once(char::is_whitespace)?;
+        Some((ahead.trim().parse().ok()?, behind.trim().parse().ok()?))
+    };
+    both().with_context(|| format!("git rev-list --left-right --count wrote {counted:?}"))
+}
+
 /// The name commits are made under at `dir`, by git's configuration.
 pub fn user_name(dir: &Path) -> Option<String> {
     git(dir, &["config", "--get", "user.name"]).ok().filter(|name| !name.is_empty())
