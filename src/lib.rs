@@ -9,6 +9,7 @@ file, `inventory` looks at what each listed project is on this machine,
 and `scan` writes entries for the file from the repositories it finds.
 */
 
+pub mod config;
 pub mod git;
 pub mod giturl;
 pub mod paths;
