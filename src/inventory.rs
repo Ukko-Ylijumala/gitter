@@ -140,9 +140,9 @@ The columns `items` need: the hosts of the configuration in its order,
 all of them, so the table is the same shape whatever is listed; then
 whatever else the remotes are on, in the order met.
 */
-pub fn columns(config: &Config, items: &[Item]) -> Vec<Place> {
+pub fn columns<'i>(config: &Config, items: impl IntoIterator<Item = &'i Item<'i>>) -> Vec<Place> {
     let mut columns: Vec<Place> = config.hosts.keys().map(|label| Place::Host(label.clone())).collect();
-    for remote in items.iter().flat_map(|item| item.checkout.remotes()) {
+    for remote in items.into_iter().flat_map(|item| item.checkout.remotes()) {
         if !columns.contains(&remote.place) {
             columns.push(remote.place.clone());
         }

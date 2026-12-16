@@ -14,8 +14,11 @@ edition = "2024"
 [dependencies]
 anyhow = "1"
 clap = { version = "4.5", features = ["cargo", "derive"] }
+# crossterm and ratatui: the versions are minitui's, whose API is their types
+crossterm = "0.29"
 # the projects and hosts of a configuration keep the order they were written in
 indexmap = { version = "2", features = ["serde"] }
+ratatui = { version = "0.30", default-features = false, features = ["crossterm_0_29"] }
 serde = { version = "1", features = ["derive"] }
 strum = { version = "0.28", features = ["derive"] }
 # preserve_order: the merged layers' tables stay in file order, which is column order
@@ -26,6 +29,11 @@ toml = { version = "1.1", features = ["preserve_order"] }
 git = "https://github.com/Ukko-Ylijumala/miniappkit-rs"
 version = "0.1.4"
 features = ["config-toml"]
+
+# the TUI's building blocks
+[dependencies.minitui]
+git = "https://github.com/Ukko-Ylijumala/minitui-rs"
+version = "0.1.15"
 
 # the plain table of `gitter list`
 [dependencies.miniutils]

@@ -17,8 +17,10 @@ pub mod giturl;
 pub mod inventory;
 pub mod par;
 pub mod paths;
+pub mod report;
 pub mod scan;
 pub mod status;
+pub mod tui;
 
 #[cfg(test)]
 pub(crate) mod testrepo;

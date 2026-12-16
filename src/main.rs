@@ -7,31 +7,23 @@ use gitter::{
     args::{Cli, Cmd},
     config::{Config, NewProject, Project, Role, append_project, render_project},
     git,
-    inventory::{Checkout, Item, Place, columns, survey},
-    par::par_map,
+    inventory::{Checkout, Place},
     paths::abbreviate_home,
+    report::{DETACHED, NONE, Report, Survey, ago, committed},
     scan::{ScanOpts, scan},
-    status::{Branch, Status, status},
+    status::Branch,
+    tui,
 };
 use miniutils::simple_tabulate;
 use std::{
+    io::{IsTerminal, stdout},
     path::{Path, PathBuf},
     process::ExitCode,
-    time::{Duration, SystemTime},
+    time::SystemTime,
 };
-use timesince::DurationFormat;
 
-/// A cell with nothing in it.
-const NONE: &str = "-";
 /// The exit status of `status --check` when something needs attention.
 const EXIT_ATTENTION: u8 = 2;
-
-/// A project as `status` shows it: what is at its path, and where that stands.
-struct Report<'a> {
-    item: Item<'a>,
-    /// [None] for a project that is not a repository here.
-    status: Option<Result<Status>>,
-}
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
@@ -47,8 +39,10 @@ fn main() -> ExitCode {
 fn run(cli: Cli) -> Result<ExitCode> {
     let config: Config = Config::load(cli.config.as_deref())?;
     match cli.cmd {
-        // the TUI's place, once there is one
-        None => print_status(&config, false, false, false),
+        // a pipe or a file gets the table: there is no terminal to draw on
+        None if !stdout().is_terminal() => print_status(&config, false, false, false),
+        None if no_projects(&config) => Ok(ExitCode::SUCCESS),
+        None => tui::run(&config).map(|()| ExitCode::SUCCESS),
         Some(Cmd::Status { all, branches, check }) => print_status(&config, all, branches, check),
         Some(Cmd::List { all }) => list(&config, all).map(|()| ExitCode::SUCCESS),
         Some(Cmd::Scan { roots, owner, author, depth }) => {
@@ -69,41 +63,20 @@ fn no_projects(config: &Config) -> bool {
     config.projects.is_empty()
 }
 
-/// The projects to show, each looked at; a skipped one is not looked at, shown or not.
-fn look<'a>(config: &'a Config, all: bool) -> Vec<Item<'a>> {
-    let shown: Vec<&Project> = config.projects.iter().filter(|project| all || !(project.hidden || project.skip)).collect();
-    par_map(&shown, |project| match project.skip {
-        true => Item { project, checkout: Checkout::Missing, warnings: Vec::new() },
-        false => survey(config, project),
-    })
-}
-
-/// What is said after a table: how many projects it left out, and what the configuration has wrong.
-fn footnotes(config: &Config, items: &[&Item]) {
-    let unlisted: usize = config.projects.len() - items.len();
+/// What is said after a table: how many projects it left out, and what could not be borne out or read.
+fn footnotes(config: &Config, survey: &Survey) {
+    let unlisted: usize = config.projects.len() - survey.reports.len();
     if unlisted > 0 {
         println!("{unlisted} hidden or skipped (--all lists them)");
     }
-    for warning in items.iter().flat_map(|item| &item.warnings) {
-        eprintln!("warning: {warning}");
-    }
-}
-
-/// Why a project has no branch to show, or its flags: what the notes of both tables share.
-fn notes(item: &Item) -> Vec<&'static str> {
-    let project: &Project = item.project;
-    let mut notes: Vec<&str> = Vec::new();
-    match &item.checkout {
-        Checkout::Missing if !project.skip => notes.push("not cloned here"),
-        Checkout::Broken(_) => notes.push("not a repository"),
-        _ => {}
-    }
-    for (flag, note) in [(project.skip, "skipped"), (project.hidden, "hidden"), (project.hold, "held")] {
-        if flag {
-            notes.push(note);
+    for report in &survey.reports {
+        for warning in &report.item.warnings {
+            eprintln!("warning: {warning}");
+        }
+        if let Some(Err(e)) = &report.status {
+            eprintln!("warning: {}: {e:#}", report.project().name);
         }
     }
-    notes
 }
 
 /* ===== list ================================================================ */
@@ -113,43 +86,39 @@ fn list(config: &Config, all: bool) -> Result<()> {
     if no_projects(config) {
         return Ok(());
     }
-    let items: Vec<Item> = look(config, all);
-    let places: Vec<Place> = columns(config, &items);
+    let survey = Survey::take(config, all);
 
     let mut headers: Vec<&str> = vec!["project", "group", "branch"];
-    headers.extend(places.iter().map(Place::label));
+    headers.extend(survey.places.iter().map(Place::label));
     headers.extend(["notes", "path"]);
-    let rows: Vec<Vec<String>> = items.iter().map(|item| row(item, &places)).collect();
+    let rows: Vec<Vec<String>> = survey.reports.iter().map(|report| row(report, &survey.places)).collect();
     for line in simple_tabulate(rows, Some(&headers)) {
         println!("{line}");
     }
     println!();
-    footnotes(config, &items.iter().collect::<Vec<_>>());
+    footnotes(config, &survey);
     Ok(())
 }
 
-fn row(item: &Item, places: &[Place]) -> Vec<String> {
-    let project: &Project = item.project;
-    let branch: String = match &item.checkout {
+fn row(report: &Report, places: &[Place]) -> Vec<String> {
+    let project: &Project = report.project();
+    let branch: String = match &report.item.checkout {
         Checkout::Ready { branch: Some(branch), .. } => branch.clone(),
-        Checkout::Ready { branch: None, .. } => "(detached)".to_string(),
+        Checkout::Ready { branch: None, .. } => DETACHED.to_string(),
         _ => NONE.to_string(),
     };
-    let notes: Vec<&str> = notes(item);
+    let notes: Vec<&str> = report.notes();
     let mut row: Vec<String> = vec![project.name.clone(), project.group.clone().unwrap_or_else(|| NONE.to_string()), branch];
-    row.extend(places.iter().map(|place| cell(item, place)));
+    row.extend(places.iter().map(|place| remotes_cell(report, place)));
     row.push(if notes.is_empty() { NONE.to_string() } else { notes.join(", ") });
     row.push(abbreviate_home(&project.path));
     row
 }
 
-/// The remotes of `item` in `place`: the name, and its role unless it is synced.
-fn cell(item: &Item, place: &Place) -> String {
-    let here: Vec<String> = item
-        .checkout
-        .remotes()
-        .iter()
-        .filter(|remote| remote.place == *place)
+/// The remotes of a project in `place`: the name, and its role unless it is synced.
+fn remotes_cell(report: &Report, place: &Place) -> String {
+    let here: Vec<String> = report
+        .remotes_in(place)
         .map(|remote| match remote.role {
             Role::Sync => remote.name.clone(),
             role => format!("{} ({role})", remote.name),
@@ -169,145 +138,51 @@ fn print_status(config: &Config, all: bool, branches: bool, check: bool) -> Resu
     if no_projects(config) {
         return Ok(ExitCode::SUCCESS);
     }
-    let items: Vec<Item> = look(config, all);
-    let places: Vec<Place> = columns(config, &items);
-    let reports: Vec<Report> = par_map(&items, |item| Report {
-        item: item.clone(),
-        status: match &item.checkout {
-            Checkout::Ready { remotes, .. } => Some(status(item.project, remotes)),
-            _ => None,
-        },
-    });
+    let survey = Survey::take(config, all);
+    let places: &[Place] = &survey.places;
 
-    let now = SystemTime::now();
     let mut headers: Vec<&str> = vec!["project", "branch", "local"];
     headers.extend(places.iter().map(Place::label));
     headers.extend(["fetched", "last commit"]);
-    let mut rows: Vec<Vec<String>> = Vec::with_capacity(reports.len());
-    for report in &reports {
-        rows.push(report.row(&places, now));
-        if branches && let Some(Ok(status)) = &report.status {
-            rows.extend(status.others().map(|branch| report.branch_row(branch, &places, now)));
+    let mut rows: Vec<Vec<String>> = Vec::with_capacity(survey.reports.len());
+    for report in &survey.reports {
+        rows.push(status_row(report, places, survey.taken));
+        if branches && let Some(status) = report.standing() {
+            rows.extend(status.others().map(|branch| branch_row(report, branch, places, survey.taken)));
         }
     }
     for line in simple_tabulate(rows, Some(&headers)) {
         println!("{line}");
     }
 
-    let attention: usize = reports.iter().filter(|report| report.needs_attention()).count();
-    println!("\n{} projects, {attention} not where their remotes are", reports.len());
-    footnotes(config, &items.iter().collect::<Vec<_>>());
-    for report in &reports {
-        if let Some(Err(e)) = &report.status {
-            eprintln!("warning: {}: {e:#}", report.item.project.name);
-        }
-    }
+    let attention: usize = survey.attention();
+    println!("\n{} projects, {attention} not where their remotes are", survey.reports.len());
+    footnotes(config, &survey);
     Ok(if check && attention > 0 { ExitCode::from(EXIT_ATTENTION) } else { ExitCode::SUCCESS })
 }
 
-impl Report<'_> {
-    /// Whether the project has work no remote has, or cannot be told.
-    fn needs_attention(&self) -> bool {
-        match &self.status {
-            Some(Ok(status)) => status.needs_attention(),
-            Some(Err(_)) => true,
-            None => matches!(self.item.checkout, Checkout::Broken(_)),
-        }
-    }
-
-    /// The project's row: the branch checked out.
-    fn row(&self, places: &[Place], now: SystemTime) -> Vec<String> {
-        let name: String = self.item.project.name.clone();
-        let Some(Ok(status)) = &self.status else {
-            let mut notes: Vec<&str> = notes(&self.item);
-            if self.status.is_some() {
-                notes.push("unreadable");
-            }
-            return self.cells(name, NONE.to_string(), notes.join(", "), None, places, NONE.to_string(), NONE.to_string());
-        };
-        let head: Option<&Branch> = status.head();
-        let branch: String = match (head, &self.item.checkout) {
-            (Some(head), _) => head.name.clone(),
-            (None, Checkout::Ready { branch: Some(unborn), .. }) => format!("{unborn} (no commits)"),
-            (None, _) => "(detached)".to_string(),
-        };
-        let fetched: String = status.fetched.map_or_else(|| "never".to_string(), |when| ago(when, now));
-        let committed: String = head.map_or_else(|| NONE.to_string(), |head| ago(committed(head), now));
-        self.cells(name, branch, self.local(status), head, places, fetched, committed)
-    }
-
-    /// The row of a branch that is not checked out, under its project's.
-    fn branch_row(&self, branch: &Branch, places: &[Place], now: SystemTime) -> Vec<String> {
-        let none = String::new;
-        self.cells(none(), branch.name.clone(), none(), Some(branch), places, none(), ago(committed(branch), now))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn cells(
-        &self,
-        project: String,
-        branch_name: String,
-        local: String,
-        branch: Option<&Branch>,
-        places: &[Place],
-        fetched: String,
-        committed: String,
-    ) -> Vec<String> {
-        let mut row: Vec<String> = vec![project, branch_name, local];
-        row.extend(places.iter().map(|place| self.cell(branch, place)));
-        row.extend([fetched, committed]);
-        row
-    }
-
-    /// Where `branch` stands against the remotes in `place`.
-    fn cell(&self, branch: Option<&Branch>, place: &Place) -> String {
-        let here: Vec<String> = self
-            .item
-            .checkout
-            .remotes()
-            .iter()
-            .filter(|remote| remote.place == *place)
-            .filter_map(|remote| {
-                let branch: &Branch = branch?;
-                Some(match branch.against.iter().find(|against| against.remote == remote.name) {
-                    Some(against) if against.role == Role::Sync => against.standing.to_string(),
-                    Some(against) => format!("{} ({})", against.standing, against.role),
-                    None => Role::Ignore.to_string(),
-                })
-            })
-            .collect();
-        if here.is_empty() { NONE.to_string() } else { here.join(", ") }
-    }
-
-    /// What is in the work tree and on no remote, and how many other branches are out of sync.
-    fn local(&self, status: &Status) -> String {
-        let mut parts: Vec<String> = Vec::new();
-        if status.local.dirty > 0 {
-            parts.push(format!("{} changed", status.local.dirty));
-        }
-        if status.local.stashes > 0 {
-            parts.push(format!("{} stashed", status.local.stashes));
-        }
-        if let Some(busy) = status.local.busy {
-            parts.push(format!("in a {busy}"));
-        }
-        let others: usize = status.others().filter(|branch| branch.unsettled()).count();
-        if others > 0 {
-            parts.push(format!("+{others} br"));
-        }
-        parts.extend(notes(&self.item).into_iter().map(str::to_string));
-        if parts.is_empty() { "clean".to_string() } else { parts.join(", ") }
-    }
+/// A project's row: the branch checked out.
+fn status_row(report: &Report, places: &[Place], now: SystemTime) -> Vec<String> {
+    let head: Option<&Branch> = report.head();
+    let (fetched, committed): (String, String) = match report.standing() {
+        Some(status) => (
+            status.fetched.map_or_else(|| "never".to_string(), |when| ago(when, now)),
+            head.map_or_else(|| NONE.to_string(), |head| ago(committed(head), now)),
+        ),
+        None => (NONE.to_string(), NONE.to_string()),
+    };
+    let mut row: Vec<String> = vec![report.project().name.clone(), report.branch_label(), report.local_label()];
+    row.extend(places.iter().map(|place| report.cell(head, place)));
+    row.extend([fetched, committed]);
+    row
 }
 
-/// When the last commit of `branch` was made.
-fn committed(branch: &Branch) -> SystemTime {
-    SystemTime::UNIX_EPOCH + Duration::from_secs(branch.committed.max(0).unsigned_abs())
-}
-
-/// How long before `now` `when` was: `25 min ago`.
-fn ago(when: SystemTime, now: SystemTime) -> String {
-    DurationFormat::AGO.format(now.duration_since(when).unwrap_or_default())
+/// The row of a branch that is not checked out, under its project's.
+fn branch_row(report: &Report, branch: &Branch, places: &[Place], now: SystemTime) -> Vec<String> {
+    let mut row: Vec<String> = vec![String::new(), branch.name.clone(), String::new()];
+    row.extend(places.iter().map(|place| report.cell(Some(branch), place)));
+    row.extend([String::new(), ago(committed(branch), now)]);
+    row
 }
 
 /* ===== scan ================================================================ */

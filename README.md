@@ -5,8 +5,9 @@ who works on more than one machine and uses the remotes to carry the work
 between them.
 
 **Status: early.** The configuration, the inventory of projects, their
-status as of the last fetch, and the `status` / `list` / `scan` / `add`
-commands are there. Fetching, syncing and the TUI are not yet.
+status as of the last fetch, the TUI that shows it, and the `status` /
+`list` / `scan` / `add` commands are there. Fetching and syncing are not
+yet: nothing here asks a remote anything.
 
 ## Configuration
 
@@ -55,6 +56,53 @@ skip = true                     # not wanted on this machine
   own, under the host's name.
 - A key the program does not know is an error.
 - A list in a later file replaces the list in an earlier one.
+
+## The TUI
+
+`gitter` alone opens it: a row a project, a column a host, and in each
+cell where the branch checked out stands against the remote there.
+
+```
+ gitter  4 projects · 2 need attention · 1 hidden
+┌ projects ────────────────────────────────────────────────────────────────┐┌ gamma ──────────────────────┐
+│project    branch    local            forge    work    fetched    commit  ││path    ~/src/gamma          │
+│gamma      master    +1 br            -        ↓4      1 h ago    9 d ago ││branch  master               │
+│── tools ──                                                               ││tree    clean                │
+│alpha      main      clean            ok       ↑3 m    1 h ago    2 d ago ││commit  9 d ago              │
+│beta       main      2 changed        ↑1       -       1 h ago    1 d ago ││fetched 1 h ago              │
+│── libs ──                                                                ││                             │
+│epsilon    -         not cloned here  -        -       -          -       ││remotes                      │
+└──────────────────────────────────────────────────────────────────────────┘└─────────────────────────────┘
+ ? help  q quit  / filter  s sort  ! attention  g groups  a hidden  d detail  r reread      read just now
+```
+
+The pane beside the table is the project the cursor is on: its remotes,
+and every branch kept in sync against each of them. The repositories are
+read again every half a minute, and on `r`.
+
+| key | |
+| --- | --- |
+| `↑` `↓` `j` `k`, `PgUp` `PgDn`, `Home` `End` | the project |
+| `←` `→` `h` `l` | the column; a host's column is the project's remote there |
+| `/` | filter: Enter keeps it, Esc drops it |
+| `s`, `S` | sort by the column (again turns it round); the order of the configuration |
+| `!` | only what needs attention |
+| `g` | under the groups, or not |
+| `a` | hidden and skipped projects too |
+| `d`, `Enter` | the project's pane |
+| `r` | read the repositories again |
+| `?`, `F1` | help |
+| `q`, `Ctrl-C` | quit |
+
+A word of the filter is looked for in the name, the group, the branch
+and the path, and every word must hold. A word may ask one thing instead:
+`is:dirty`, `is:stashed`, `is:busy`, `is:ahead`, `is:behind`,
+`is:diverged`, `is:absent`, `is:lagging` (a mirror behind the branch),
+`is:attention`, `is:clean`, `is:missing`, `is:hidden`, `is:held`;
+`g:GROUP`, `h:HOST`, `b:BRANCH`.
+
+Where the output is not a terminal, `gitter` alone prints what
+`gitter status` does.
 
 ## Commands
 
