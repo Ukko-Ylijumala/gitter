@@ -1,4 +1,5 @@
 // Copyright (c) 2026 Mikko Tanner. All rights reserved.
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 //! CLI argument handling.
 

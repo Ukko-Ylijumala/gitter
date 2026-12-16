@@ -1,4 +1,5 @@
 // Copyright (c) 2026 Mikko Tanner. All rights reserved.
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 /*!
 A remote's URL taken apart: the host it is on, which decides its column,

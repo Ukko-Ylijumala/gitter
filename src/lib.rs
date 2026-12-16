@@ -1,4 +1,5 @@
 // Copyright (c) 2026 Mikko Tanner. All rights reserved.
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 /*!
 Keeping many git projects in sync with each of their remotes.

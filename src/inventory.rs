@@ -1,4 +1,5 @@
 // Copyright (c) 2026 Mikko Tanner. All rights reserved.
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 /*!
 What each project of the configuration is on this machine: whether it is

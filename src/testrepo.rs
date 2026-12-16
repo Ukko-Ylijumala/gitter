@@ -1,4 +1,5 @@
 // Copyright (c) 2026 Mikko Tanner. All rights reserved.
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Throwaway repositories for the tests, made by git itself and blind to
 //! the configuration of whoever runs them.

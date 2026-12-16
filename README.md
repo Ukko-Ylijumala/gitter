@@ -80,3 +80,7 @@ inside other repositories are not listed.
 
 `add` appends the repository of the current directory. Neither command
 rewrites what the file already has.
+
+## License
+
+GPL-3.0-or-later; see [LICENSE](LICENSE).
