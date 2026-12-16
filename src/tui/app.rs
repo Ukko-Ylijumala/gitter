@@ -17,6 +17,7 @@ use minitui::{
 use std::{
     cmp::{Ordering, Reverse},
     collections::HashMap,
+    mem,
     sync::mpsc::Sender,
     time::{Duration, SystemTime},
 };
@@ -26,7 +27,7 @@ use super::query;
 use crate::{
     askpass::Question,
     config::{Config, OnDiverged, Project, Role},
-    inventory::{Checkout, Place, RemoteInfo, role_of},
+    inventory::{self, Checkout, Place, RemoteInfo, role_of},
     report::{Report, Survey, against},
     state::State,
     status::{Against, Standing},
@@ -301,6 +302,7 @@ impl<'a> App<'a> {
             asked_again: false,
             last_prompt: None,
         };
+        app.lay_columns();
         app.arrange();
         app
     }
@@ -349,19 +351,36 @@ impl<'a> App<'a> {
 
     /// The repositories were looked at again: the same view of what they are now.
     pub fn replace(&mut self, survey: Survey<'a>) {
-        let column: Option<Place> = match self.column() {
-            Some(Col::Place(i)) => self.survey.places.get(i).cloned(),
-            _ => None,
-        };
         let name: Option<String> = self.selected().map(|report| report.project().name.clone());
-        self.survey = survey;
+        // the columns there were stay until those of what is listed now are laid
+        let places: Vec<Place> = mem::replace(&mut self.survey, survey).places;
+        self.survey.places = places;
         self.reading = false;
-        // a host's column may be elsewhere now, or gone
-        if let Some(place) = column {
-            let at: Option<usize> = self.survey.places.iter().position(|p| *p == place);
-            self.grid.select_column(at.map(|i| LEADING.len() + i));
-        }
+        self.lay_columns();
         self.arrange_around(name);
+    }
+
+    /**
+    Give the table the columns of what is on the list: the hosts of the
+    configuration, and whatever else a listed project has a remote on. A
+    host that only hidden projects are on has no column while they are
+    off the list. The cursor and the sort stay on their columns, which
+    may be elsewhere now; on none, if theirs is gone.
+    */
+    fn lay_columns(&mut self) {
+        let listed = self.survey.reports.iter().filter(|report| !self.off_list(report)).map(|report| &report.item);
+        let new: Vec<Place> = inventory::columns(self.config, listed);
+        let old: Vec<Place> = mem::replace(&mut self.survey.places, new);
+        let new: &[Place] = &self.survey.places;
+        let moved = |index: usize| match Col::at(index, old.len())? {
+            Col::Place(i) => new.iter().position(|place| *place == old[i]).map(|at| LEADING.len() + at),
+            _ if index < LEADING.len() => Some(index),
+            _ => Some(index - old.len() + new.len()),
+        };
+        let column: Option<usize> = self.grid.column().and_then(moved);
+        let sort: Option<Sort> = self.sort.and_then(|sort| Some(Sort { column: moved(sort.column)?, ..sort }));
+        self.grid.select_column(column);
+        self.sort = sort;
     }
 
     /// List the projects anew, the cursor staying on its project.
@@ -567,6 +586,7 @@ impl<'a> App<'a> {
                     true => format!("{unlisted} hidden or skipped listed too"),
                     false => format!("{unlisted} hidden or skipped off the list"),
                 });
+                self.lay_columns();
                 self.arrange();
             }
             KeyCode::Char('!') => {
@@ -745,6 +765,7 @@ impl<'a> App<'a> {
                 let name: &str = &report.project().name;
                 if let Some(old) = self.survey.reports.iter_mut().find(|old| old.project().name == name) {
                     *old = *report;
+                    self.lay_columns();
                     self.arrange();
                 }
             }
@@ -1313,14 +1334,42 @@ mod tests {
         assert_eq!(press(&mut app, KeyCode::Char('r')), Action::Reread);
         app.reading = true;
 
-        // the hosts the other way round, and a project fewer above the cursor
+        // a project fewer above the cursor
         let mut survey = fake::survey(&config);
-        survey.places.reverse();
         survey.reports.remove(1);
         app.replace(survey);
         assert!(!app.reading);
-        assert_eq!((on(&app), app.column()), ("epsilon", Some(Col::Place(0))));
+        assert_eq!((on(&app), app.column()), ("epsilon", Some(Col::Place(1))));
         assert_eq!(listed(&app), ["gamma", "[tools]", "beta", "[libs]", "epsilon"]);
+    }
+
+    #[test]
+    fn a_host_only_hidden_projects_are_on_has_a_column_when_they_are_listed() {
+        let config = fake::config();
+        let state = State::default();
+        let mut survey = fake::survey(&config);
+        let Checkout::Ready { remotes, .. } = &mut survey.reports[3].item.checkout else { panic!("not cloned") };
+        remotes[0].place = Place::Unlisted("example.net".to_string());
+        let mut app = App::new(&config, survey, &state);
+        let titles = |app: &App| app.survey.places.iter().map(|place| place.label().to_string()).collect::<Vec<_>>();
+        assert_eq!(titles(&app), ["forge", "work"]);
+
+        // sorted by the last column, which stays the last as one comes in before it
+        _ = press(&mut app, KeyCode::Left);
+        _ = press(&mut app, KeyCode::Char('s'));
+        assert_eq!((app.column(), app.sort.map(|sort| sort.column)), (Some(Col::Commit), Some(6)));
+        _ = press(&mut app, KeyCode::Char('a'));
+        assert_eq!(titles(&app), ["forge", "work", "example.net"]);
+        assert_eq!((app.column(), app.sort.map(|sort| sort.column)), (Some(Col::Commit), Some(7)));
+
+        // the cursor and the sort on the column that goes: on none after
+        _ = press(&mut app, KeyCode::Left);
+        _ = press(&mut app, KeyCode::Left);
+        _ = press(&mut app, KeyCode::Char('s'));
+        assert_eq!((app.column(), app.sort.map(|sort| sort.column)), (Some(Col::Place(2)), Some(5)));
+        _ = press(&mut app, KeyCode::Char('a'));
+        assert_eq!(titles(&app), ["forge", "work"]);
+        assert_eq!((app.column(), app.sort), (None, None));
     }
 
     fn jobs_of(action: Action) -> Vec<String> {

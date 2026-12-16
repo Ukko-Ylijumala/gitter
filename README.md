@@ -62,7 +62,8 @@ url = { origin = "git@example.com:alice/baz.git", work = "git@git.example.org:te
   only to give it another role than the default: the remote the checked
   out branch follows (or the only remote) is `sync`, any other `mirror`.
 - A remote on a host no `[host.*]` table matches gets a column of its
-  own, under the host's name.
+  own, under the host's name, while a project with such a remote is
+  listed: a host only hidden projects are on has none until they are.
 - A key the program does not know is an error.
 - A list in a later file replaces the list in an earlier one.
 
