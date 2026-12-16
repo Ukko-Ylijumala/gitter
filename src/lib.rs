@@ -1,0 +1,17 @@
+// Copyright (c) 2026 Mikko Tanner. All rights reserved.
+
+/*!
+Keeping many git projects in sync with each of their remotes.
+
+The projects are the ones a configuration file lists; nothing about
+whose they are or where they are hosted is built in. `config` reads that
+file, `inventory` looks at what each listed project is on this machine,
+and `scan` writes entries for the file from the repositories it finds.
+*/
+
+pub mod git;
+pub mod giturl;
+pub mod paths;
+
+#[cfg(test)]
+pub(crate) mod testrepo;
