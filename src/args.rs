@@ -1,0 +1,69 @@
+// Copyright (c) 2026 Mikko Tanner. All rights reserved.
+
+//! CLI argument handling.
+
+use clap::{Parser, Subcommand};
+use std::path::PathBuf;
+
+/// How far below a root `scan` looks unless told.
+const SCAN_DEPTH: usize = 4;
+
+/// Keeps many git projects in sync with each of their remotes.
+#[derive(Debug, Parser)]
+#[command(name = "gitter", version, about)]
+pub struct Cli {
+    /// The configuration file, instead of gitter/config.toml in the configuration home.
+    #[arg(long, global = true, value_name = "FILE")]
+    pub config: Option<PathBuf>,
+
+    #[command(subcommand)]
+    pub cmd: Option<Cmd>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Cmd {
+    /// List the projects of the configuration and where their remotes are.
+    List {
+        /// Also the projects that are hidden or skipped.
+        #[arg(short, long)]
+        all: bool,
+    },
+
+    /// Find repositories and print them as projects for the configuration file.
+    Scan {
+        /// The directories to look under.
+        #[arg(required = true, value_name = "DIR")]
+        roots: Vec<PathBuf>,
+
+        /// Only repositories with a remote owned by NAME: alice, team/sub, example.com/alice.
+        #[arg(long, value_name = "NAME")]
+        owner: Vec<String>,
+
+        /// Whose commits are one's own, by name or address [default: git's user.name].
+        #[arg(long, value_name = "TEXT")]
+        author: Vec<String>,
+
+        /// How many directories below a DIR a repository may be.
+        #[arg(long, default_value_t = SCAN_DEPTH, value_name = "N")]
+        depth: usize,
+    },
+
+    /// Add the repository at DIR to the end of the configuration file.
+    Add {
+        /// A directory in the repository [default: the current one].
+        #[arg(value_name = "DIR")]
+        path: Option<PathBuf>,
+
+        /// What to call the project [default: its directory's name].
+        #[arg(long)]
+        name: Option<String>,
+
+        /// The heading to list it under.
+        #[arg(long)]
+        group: Option<String>,
+
+        /// Keep it in sync but off the list.
+        #[arg(long)]
+        hidden: bool,
+    },
+}
