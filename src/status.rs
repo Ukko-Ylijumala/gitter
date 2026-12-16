@@ -42,6 +42,14 @@ const HEAD_MARK: &str = "*";
 const FETCH_HEAD: &str = "FETCH_HEAD";
 /// In a line of that file, between what was fetched and the URL it was fetched from.
 const FETCHED_OF: &str = " of ";
+/// In a line of `git status --porcelain=v2`, the fields before the path: of a path changed,
+/// of one renamed or copied, and of one in conflict.
+const ORDINARY_FIELDS: usize = 7;
+const RENAMED_FIELDS: usize = 8;
+const UNMERGED_FIELDS: usize = 9;
+/// What that writes for the side of a path that has no change, and what both sides are of an untracked one.
+const UNCHANGED: char = '.';
+const UNTRACKED: char = '?';
 
 /// A branch here against the same branch on a remote, as last fetched.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,10 +112,23 @@ pub struct Branch {
 /// What is here and on no remote, whatever is pushed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Local {
-    /// Paths changed or untracked.
-    pub dirty: usize,
+    /// The paths changed or untracked, in the order `git status` has them.
+    pub changes: Vec<Change>,
     pub stashes: usize,
     pub busy: Option<Busy>,
+}
+
+/// A path `git status` has something to say of.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Change {
+    /// What is staged of it and what is not, a letter each as `git status --short` has them: a space for nothing.
+    pub staged: char,
+    pub unstaged: char,
+    /// Whether it is left in conflict by a merge: the letters are then of our side and of theirs.
+    pub unmerged: bool,
+    pub path: String,
+    /// The path it was renamed or copied from.
+    pub from: Option<String>,
 }
 
 /// Where a project stands.
@@ -177,8 +198,64 @@ impl Branch {
 }
 
 impl Local {
+    /// How many paths are changed or untracked.
+    pub fn dirty(&self) -> usize {
+        self.changes.len()
+    }
+
     pub fn is_clean(&self) -> bool {
-        self.dirty == 0 && self.stashes == 0 && self.busy.is_none()
+        self.changes.is_empty() && self.stashes == 0 && self.busy.is_none()
+    }
+}
+
+impl Change {
+    /**
+    A line of `git status --porcelain=v2`: `1` a path changed, `2` one
+    renamed or copied (its old path after a tab), `u` one in conflict,
+    `?` one git does not track. The path is last and may have blanks in
+    it; what is before it is a fixed count of fields for each.
+    */
+    fn parse(line: &str) -> Result<Self> {
+        let parsed = || {
+            let (kind, rest) = line.split_once(' ')?;
+            let before: usize = match kind {
+                "1" => ORDINARY_FIELDS,
+                "2" => RENAMED_FIELDS,
+                "u" => UNMERGED_FIELDS,
+                "?" => return Some(Self { staged: UNTRACKED, unstaged: UNTRACKED, unmerged: false, path: rest.to_string(), from: None }),
+                _ => return None,
+            };
+            let mut fields = rest.splitn(before + 1, ' ');
+            let mut xy = fields.next()?.chars().map(|c| if c == UNCHANGED { ' ' } else { c });
+            let (staged, unstaged): (char, char) = (xy.next()?, xy.next()?);
+            let path: &str = fields.last()?;
+            let (path, from): (&str, Option<&str>) = match (kind, path.split_once('\t')) {
+                ("2", Some((path, from))) => (path, Some(from)),
+                _ => (path, None),
+            };
+            Some(Self { staged, unstaged, unmerged: kind == "u", path: path.to_string(), from: from.map(str::to_string) })
+        };
+        parsed().with_context(|| format!("git status wrote {line:?}"))
+    }
+
+    /// Whether git does not track the path.
+    pub fn untracked(&self) -> bool {
+        self.staged == UNTRACKED
+    }
+
+    /// The path, after the one it was renamed or copied from if it was.
+    pub fn paths(&self) -> String {
+        match &self.from {
+            Some(from) => format!("{from} -> {}", self.path),
+            None => self.path.clone(),
+        }
+    }
+}
+
+/// As a line of `git status --short`.
+impl Display for Change {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        write!(f, "{}{} {}", self.staged, self.unstaged, self.paths())
     }
 }
 
@@ -260,7 +337,9 @@ pub fn status(project: &Project, remotes: &[RemoteInfo]) -> Result<Status> {
     // for-each-ref lists by name: the branch checked out goes first
     branches.sort_by_key(|branch| !branch.head);
 
-    let changed: String = git(dir, &["status", "--porcelain=v2", "--untracked-files=normal"])?;
+    // paths as they are written, not with what is not ASCII in them escaped
+    let changed: String = git(dir, &["-c", "core.quotePath=false", "status", "--porcelain=v2", "--untracked-files=normal"])?;
+    let changes: Vec<Change> = changed.lines().map(Change::parse).collect::<Result<_>>()?;
     let stashes: usize = match refs.iter().any(|line| line.name == STASH) {
         true => {
             let counted: String = git(dir, &["rev-list", "--walk-reflogs", "--count", STASH])?;
@@ -274,7 +353,7 @@ pub fn status(project: &Project, remotes: &[RemoteInfo]) -> Result<Status> {
     let fetched: Option<SystemTime> = fs::metadata(&fetch_head).and_then(|meta| meta.modified()).ok();
     let fetched_from: Vec<String> = fetched_from(&fs::read_to_string(&fetch_head).unwrap_or_default(), remotes);
 
-    Ok(Status { branches, local: Local { dirty: changed.lines().count(), stashes, busy }, fetched, fetched_from })
+    Ok(Status { branches, local: Local { changes, stashes, busy }, fetched, fetched_from })
 }
 
 /**
@@ -434,16 +513,38 @@ mod tests {
         fs::write(repo.path().join("new.txt"), "new\n").unwrap();
         fs::write(repo.path().join("more.txt"), "more\n").unwrap();
         let status = status_of(&repo, "");
-        assert_eq!(status.local, Local { dirty: 2, stashes: 0, busy: None });
+        assert_eq!((status.local.dirty(), status.local.stashes, status.local.busy), (2, 0, None));
         assert!(status.needs_attention());
 
         repo.git(&["add", "new.txt"]);
         repo.git(&["-c", "user.name=Alice Example", "-c", "user.email=alice@example.com", "stash", "-q"]);
         let status = status_of(&repo, "");
-        assert_eq!(status.local, Local { dirty: 1, stashes: 1, busy: None });
+        assert_eq!((status.local.dirty(), status.local.stashes, status.local.busy), (1, 1, None));
 
         fs::write(repo.path().join(".git/MERGE_HEAD"), "").unwrap();
         assert_eq!(status_of(&repo, "").local.busy, Some(Busy::Merge));
+    }
+
+    #[test]
+    fn each_path_changed_is_told_as_git_status_tells_it() {
+        let tmp = tempdir().unwrap();
+        let repo = pushed(&tmp);
+        for name in ["kept.txt", "old name.txt", "gone.txt"] {
+            fs::write(repo.path().join(name), format!("{name}: a line or two\nto know it by\n")).unwrap();
+        }
+        repo.git(&["add", "."]);
+        repo.git(&["-c", "user.name=Alice Example", "-c", "user.email=alice@example.com", "commit", "-q", "-m", "more"]);
+
+        fs::write(repo.path().join("kept.txt"), "staged\n").unwrap();
+        repo.git(&["add", "kept.txt"]);
+        fs::write(repo.path().join("kept.txt"), "and changed again\n").unwrap();
+        repo.git(&["mv", "old name.txt", "new name.txt"]);
+        fs::remove_file(repo.path().join("gone.txt")).unwrap();
+        fs::write(repo.path().join("päivä.txt"), "new\n").unwrap();
+
+        let changes: Vec<String> = status_of(&repo, "").local.changes.iter().map(Change::to_string).collect();
+        assert_eq!(changes, [" D gone.txt", "MM kept.txt", "R  old name.txt -> new name.txt", "?? päivä.txt"]);
+        assert!(Change::parse("x of a kind not known").is_err());
     }
 
     #[test]

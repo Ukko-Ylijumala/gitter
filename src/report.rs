@@ -117,8 +117,8 @@ impl<'a> Report<'a> {
     pub fn local_label(&self) -> String {
         let mut parts: Vec<String> = Vec::new();
         if let Some(status) = self.standing() {
-            if status.local.dirty > 0 {
-                parts.push(format!("{} changed", status.local.dirty));
+            if status.local.dirty() > 0 {
+                parts.push(format!("{} changed", status.local.dirty()));
             }
             if status.local.stashes > 0 {
                 parts.push(format!("{} stashed", status.local.stashes));

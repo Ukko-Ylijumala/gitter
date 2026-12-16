@@ -10,7 +10,8 @@ any of them.
   and a branch `topic` that has diverged;
 - `alpha` in tools: in sync with `origin` on forge, its mirror `backup`
   on work three commits short;
-- `beta` in tools: two paths changed, one commit to push to forge;
+- `beta` in tools: a path changed and one untracked, one commit to push
+  to forge;
 - `delta` in libs: hidden, in sync;
 - `epsilon` in libs: not cloned here.
 */
@@ -25,7 +26,7 @@ use crate::{
     config::{Config, Role},
     inventory::{Checkout, Item, Place, RemoteInfo},
     report::{Report, Survey},
-    status::{Against, Branch, Local, Standing, Status},
+    status::{Against, Branch, Change, Local, Standing, Status},
 };
 
 static CONFIG: &str = r#"
@@ -74,6 +75,10 @@ fn remote(name: &str, host: &str, label: &str, role: Role) -> RemoteInfo {
         place: Place::Host(label.to_string()),
         role,
     }
+}
+
+fn change(staged: char, unstaged: char, path: &str) -> Change {
+    Change { staged, unstaged, unmerged: false, path: path.to_string(), from: None }
 }
 
 fn forge(role: Role) -> RemoteInfo {
@@ -137,7 +142,7 @@ pub fn survey(config: &Config) -> Survey<'_> {
             "beta",
             vec![origin.clone()],
             vec![branch("main", true, 1, &[(&origin, Standing::Ahead(1))])],
-            Local { dirty: 2, ..clean() },
+            Local { changes: vec![change(' ', 'M', "src/lib.rs"), change('?', '?', "notes.txt")], ..clean() },
         ),
         ready(config, "delta", vec![origin.clone()], vec![branch("main", true, 5, &[(&origin, Standing::InSync)])], clean()),
         Report {

@@ -157,6 +157,8 @@ pub struct App<'a> {
     pub detail: bool,
     /// The help, when it is up.
     pub help: Option<Scroll>,
+    /// The list of what has changed in the selected project's work tree, when it is up.
+    pub changes: Option<Scroll>,
     pub toast: Toast,
     /// Whether the repositories are being looked at again.
     pub reading: bool,
@@ -281,6 +283,7 @@ impl<'a> App<'a> {
             attention: false,
             detail: true,
             help: None,
+            changes: None,
             toast: Toast::new().ttl(TOAST_TTL),
             reading: false,
             state,
@@ -454,7 +457,7 @@ impl<'a> App<'a> {
             Some(Col::Local) => {
                 let weight = |report: &Report| {
                     report.standing().map(|status| {
-                        (status.local.busy.is_some(), status.local.dirty + status.local.stashes, report.needs_attention())
+                        (status.local.busy.is_some(), status.local.dirty() + status.local.stashes, report.needs_attention())
                     })
                 };
                 sort.cmp_opt(weight(a), weight(b))
@@ -501,6 +504,17 @@ impl<'a> App<'a> {
         self.toast.info(word);
     }
 
+    /// Put the list of what has changed in the selected project's work tree up, if anything has.
+    fn list_changes(&mut self) {
+        let Some(report) = self.selected() else { return };
+        let name: &str = &report.project().name;
+        match report.standing().map(|status| status.local.dirty()) {
+            Some(0) => self.toast.info(format!("{name}: nothing changed in its work tree")),
+            Some(_) => self.changes = Some(Scroll::new()),
+            None => self.toast.info(format!("{name}: no work tree here to look at")),
+        }
+    }
+
     /* ===== keys ============================================================ */
 
     /// One key.
@@ -515,6 +529,13 @@ impl<'a> App<'a> {
         if let Some(scroll) = &mut self.help {
             match key.code {
                 KeyCode::Esc | KeyCode::Char('q' | '?') | KeyCode::F(1) | KeyCode::Enter => self.help = None,
+                _ => _ = scroll.key(key),
+            }
+            return Action::None;
+        }
+        if let Some(scroll) = &mut self.changes {
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('q' | 't') | KeyCode::Enter => self.changes = None,
                 _ => _ = scroll.key(key),
             }
             return Action::None;
@@ -561,6 +582,7 @@ impl<'a> App<'a> {
                 self.log_scroll.follow();
             }
             KeyCode::Char('?') | KeyCode::F(1) => self.help = Some(Scroll::new()),
+            KeyCode::Char('t') => self.list_changes(),
             KeyCode::Char('/') => self.filter.start(),
             KeyCode::Esc if self.filter.is_active() => {
                 self.filter.clear();
@@ -1725,6 +1747,24 @@ mod tests {
         _ = press(&mut app, KeyCode::Enter);
         assert_eq!(press(&mut app, KeyCode::Char('C')), Action::None);
         assert_eq!(app.toast.get().unwrap().1, "every project listed is on this machine");
+    }
+
+    #[test]
+    fn what_has_changed_is_listed_for_a_project_that_has_changes() {
+        let config = fake::config();
+        let state = State::default();
+        let mut app = App::new(&config, fake::survey(&config), &state);
+        _ = press(&mut app, KeyCode::Char('t'));
+        assert_eq!((on(&app), app.changes.is_some()), ("gamma", false), "clean: nothing to list");
+
+        _ = press(&mut app, KeyCode::Down);
+        _ = press(&mut app, KeyCode::Down);
+        _ = press(&mut app, KeyCode::Char('t'));
+        assert_eq!((on(&app), app.changes.is_some()), ("beta", true));
+        assert_eq!(press(&mut app, KeyCode::Down), Action::None);
+        assert_eq!(on(&app), "beta", "the table does not move under it");
+        _ = press(&mut app, KeyCode::Esc);
+        assert!(app.changes.is_none());
     }
 
     #[test]

@@ -505,7 +505,7 @@ mod tests {
             assert!(why.contains("README") && why.ends_with("(taken back)"), "{resolve}: {why}");
             assert_eq!(rig.here.rev("main"), before);
             let status: Status = rig.report().status.unwrap().unwrap();
-            assert_eq!((status.local.busy, status.local.dirty), (None, 0), "{resolve}");
+            assert_eq!((status.local.busy, status.local.dirty()), (None, 0), "{resolve}");
         }
     }
 

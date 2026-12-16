@@ -82,7 +82,7 @@ impl Flag {
         match self {
             Self::Attention => report.needs_attention(),
             Self::Clean => status.is_some() && !report.needs_attention(),
-            Self::Dirty => status.is_some_and(|status| status.local.dirty > 0),
+            Self::Dirty => status.is_some_and(|status| status.local.dirty() > 0),
             Self::Stashed => status.is_some_and(|status| status.local.stashes > 0),
             Self::Busy => status.is_some_and(|status| status.local.busy.is_some()),
             Self::Ahead => any(Role::Sync, |standing| matches!(standing, Standing::Ahead(_))),

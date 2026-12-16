@@ -100,6 +100,7 @@ read again every half a minute, and on `r`.
 | `g` | under the groups, or not |
 | `a` | hidden and skipped projects too |
 | `d`, `Enter` | the project's pane |
+| `t` | what has changed in the project's work tree, as `git status --short` lists it |
 | `r` | read the repositories again |
 | `f` | fetch the project's remotes; on a host's column only its remote there |
 | `F` | fetch every remote of every project listed |

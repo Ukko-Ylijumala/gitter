@@ -26,7 +26,7 @@ use crate::{
     inventory::{Checkout, Place, RemoteInfo},
     paths::abbreviate_home,
     report::{NONE, Report, against, age, ago, committed},
-    status::{Against, Branch, Standing, Status},
+    status::{Against, Branch, Change, Standing, Status},
     sweep::{HostState, JobState, Skip},
     sync::{Act, Plan},
 };
@@ -53,6 +53,9 @@ static RUNNING_MARK: &str = "⟳ ";
 static FAILED_MARK: &str = "✗ ";
 /// After a mirror's standing: it is pushed to, and nothing is waited from it.
 static MIRROR_MARK: &str = " m";
+/// How many of the paths changed the pane lists; the rest are in the list `t` puts up.
+const CHANGES_SHOWN: usize = 8;
+static CHANGES_KEYS: &str = "↑ ↓ scroll · Esc closes";
 /// Before a remote's URL, on the line under its name.
 static URL_INDENT: &str = "    ";
 
@@ -110,6 +113,8 @@ static HELP: &str = "\
  g               under the groups, or not
  a               hidden and skipped projects too
  d  Enter        the project's pane
+ t               what has changed in the project's work tree, a
+                   path a line as git status --short has them
  r               look at the repositories again
  f               fetch the project's remotes; on a host's column
                    only its remote there
@@ -183,6 +188,15 @@ pub fn draw(frame: &mut Frame, app: &mut App, now: SystemTime) {
 
     if let Some(scroll) = &mut app.help {
         frame.render_stateful_widget(HelpPopup::new(HELP).style(Color::Cyan), frame.area(), scroll);
+    }
+    if app.changes.is_some()
+        && let Some(report) = app.selected()
+    {
+        let title: String = format!("{}: {} changed or untracked", report.project().name, plural(report.standing().map_or(0, |s| s.local.dirty()), "path"));
+        let popup = HelpPopup::new(changes_text(report)).title(title).style(Color::Yellow).footer(CHANGES_KEYS);
+        if let Some(scroll) = &mut app.changes {
+            frame.render_stateful_widget(popup, frame.area(), scroll);
+        }
     }
     match &mut app.dialog {
         Some(Dialog::Plan { errand, plans, scroll }) => {
@@ -494,6 +508,30 @@ fn labelled(label: &'static str, spans: impl IntoIterator<Item = Span<'static>>)
     Line::from(line)
 }
 
+/**
+A path changed, as a line of `git status --short` and in its colours:
+what is staged green, what is not red, as is all of a path that is
+untracked or in conflict.
+*/
+fn change_line(change: &Change) -> Line<'static> {
+    let staged: Style = if change.untracked() || change.unmerged { BAD } else { GOOD };
+    Line::from(vec![
+        Span::raw("  "),
+        Span::styled(change.staged.to_string(), staged),
+        Span::styled(change.unstaged.to_string(), BAD),
+        Span::raw(format!(" {}", change.paths())),
+    ])
+}
+
+/// What has changed in the work tree of `report`, a path a line.
+fn changes_text(report: &Report) -> Text<'static> {
+    let changes: &[Change] = report.standing().map_or(&[], |status| &status.local.changes);
+    match changes.is_empty() {
+        true => Text::from(Line::styled("  nothing has changed", DIM)),
+        false => Text::from(changes.iter().map(change_line).collect::<Vec<Line>>()),
+    }
+}
+
 /// All there is to say of the project of `report`; the remotes in `place` marked.
 fn detail(app: &App, report: &Report, place: Option<&Place>, now: SystemTime) -> Text<'static> {
     let project = report.project();
@@ -524,8 +562,8 @@ fn detail(app: &App, report: &Report, place: Option<&Place>, now: SystemTime) ->
         lines.push(labelled("branch", [Span::styled(report.branch_label(), BOLD)]));
         let local = &status.local;
         let mut tree: Vec<String> = Vec::new();
-        if local.dirty > 0 {
-            tree.push(format!("{} changed or untracked", plural(local.dirty, "path")));
+        if local.dirty() > 0 {
+            tree.push(format!("{} changed or untracked", plural(local.dirty(), "path")));
         }
         if local.stashes > 0 {
             tree.push(format!("{} stashed", local.stashes));
@@ -539,6 +577,14 @@ fn detail(app: &App, report: &Report, place: Option<&Place>, now: SystemTime) ->
         }]));
         if let Some(head) = status.head() {
             lines.push(labelled("commit", [Span::raw(ago(committed(head), now))]));
+        }
+        if !local.changes.is_empty() {
+            lines.push(Line::default());
+            lines.push(Line::styled("changes", LABEL));
+            lines.extend(local.changes.iter().take(CHANGES_SHOWN).map(change_line));
+            if let Some(more) = local.dirty().checked_sub(CHANGES_SHOWN).filter(|more| *more > 0) {
+                lines.push(Line::styled(format!("  … and {more} more: t lists them all"), DIM));
+            }
         }
     }
 
@@ -693,6 +739,32 @@ mod tests {
         assert!(line_with(&screen, "backup  work").contains("▸ backup  work   mirror"));
         assert!(line_with(&screen, "origin  forge").contains("  origin  forge  sync"));
         assert!(line_with(&screen, "* main").contains("* main  origin ok  backup ↑3 m"));
+    }
+
+    #[test]
+    fn what_has_changed_is_in_the_pane_and_all_of_it_in_a_list() {
+        let config = fake::config();
+        let state = State::default();
+        let mut survey = fake::survey(&config);
+        let local = &mut survey.reports[2].status.as_mut().unwrap().as_mut().unwrap().local;
+        let untracked: Change = local.changes[1].clone();
+        local.changes.extend((0..CHANGES_SHOWN).map(|i| Change { path: format!("more/{i}.txt"), ..untracked.clone() }));
+        let mut app = App::new(&config, survey, &state);
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Down);
+
+        let screen = render(&mut app, 130, 40);
+        assert!(line_with(&screen, "tree").contains("10 paths changed or untracked"));
+        assert!(line_with(&screen, "src/lib.rs").contains("│   M src/lib.rs"));
+        assert!(line_with(&screen, "notes.txt").contains("  ?? notes.txt"));
+        assert!(line_with(&screen, "more/5.txt").contains("  ?? more/5.txt"));
+        assert!(!screen.iter().any(|line| line.contains("more/6.txt")), "{screen:#?}");
+        assert!(line_with(&screen, "… and").contains("… and 2 more: t lists them all"));
+
+        press(&mut app, KeyCode::Char('t'));
+        let screen = render(&mut app, 130, 40);
+        assert!(line_with(&screen, "beta: ").contains("beta: 10 paths changed or untracked"));
+        assert!(line_with(&screen, "more/7.txt").contains("?? more/7.txt"));
     }
 
     #[test]

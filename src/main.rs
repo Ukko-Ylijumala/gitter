@@ -433,7 +433,7 @@ fn only_here(config: &Config, projects: &[&Project]) -> usize {
         let report = Report::of(config, project);
         let Some(status) = report.standing().filter(|status| status.needs_attention()) else { continue };
         let mut parts: Vec<String> = Vec::new();
-        for (n, word) in [(status.local.dirty, "changed"), (status.local.stashes, "stashed")] {
+        for (n, word) in [(status.local.dirty(), "changed"), (status.local.stashes, "stashed")] {
             if n > 0 {
                 parts.push(format!("{n} {word}"));
             }
