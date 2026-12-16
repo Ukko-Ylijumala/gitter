@@ -12,7 +12,9 @@ and `scan` writes entries for the file from the repositories it finds.
 pub mod config;
 pub mod git;
 pub mod giturl;
+pub mod inventory;
 pub mod paths;
+pub mod scan;
 
 #[cfg(test)]
 pub(crate) mod testrepo;
