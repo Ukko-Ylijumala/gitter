@@ -93,7 +93,7 @@ fn branch(name: &str, head: bool, days: u64, against: &[(&RemoteInfo, Standing)]
         committed: i64::try_from(TAKEN - days * DAY).unwrap(),
         against: against
             .iter()
-            .map(|(remote, standing)| Against { remote: remote.name.clone(), role: remote.role, standing: *standing })
+            .map(|(remote, standing)| Against { remote: remote.name.clone(), role: remote.role, standing: *standing, theirs: name.to_string() })
             .collect(),
     }
 }
@@ -147,4 +147,13 @@ pub fn survey(config: &Config) -> Survey<'_> {
     ];
     let places: Vec<Place> = vec![Place::Host("forge".to_string()), Place::Host("work".to_string())];
     Survey { reports, places, taken: now() }
+}
+
+/// The same, with the branch checked out of the first project diverged from its remote.
+pub fn diverged(config: &Config) -> Survey<'_> {
+    let upstream = work("origin", Role::Sync);
+    let mut survey = survey(config);
+    let main = branch("main", true, 1, &[(&upstream, Standing::Diverged { ahead: 2, behind: 1 })]);
+    survey.reports[0] = ready(config, "gamma", vec![upstream], vec![main], Local::default());
+    survey
 }

@@ -3,7 +3,7 @@
 
 //! CLI argument handling.
 
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use std::path::PathBuf;
 
 /// How far below a root `scan` looks unless told.
@@ -23,6 +23,22 @@ pub struct Cli {
 
     #[command(subcommand)]
     pub cmd: Option<Cmd>,
+}
+
+/// The projects a command is of, and whether it only says what it would do.
+#[derive(Debug, Args)]
+pub struct Which {
+    /// Only these projects [default: all that are not hidden or skipped].
+    #[arg(value_name = "PROJECT")]
+    pub projects: Vec<String>,
+
+    /// Also the projects that are hidden.
+    #[arg(short, long)]
+    pub all: bool,
+
+    /// Fetch, say what would be done, and do none of it.
+    #[arg(short = 'n', long)]
+    pub dry_run: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -58,6 +74,36 @@ pub enum Cmd {
         /// Also the projects that are hidden.
         #[arg(short, long)]
         all: bool,
+    },
+
+    /// Fetch, fast-forward what is behind and push what is ahead; nothing is forced.
+    Sync {
+        #[command(flatten)]
+        which: Which,
+
+        /// Push to the mirrors too.
+        #[arg(short, long)]
+        mirrors: bool,
+
+        /// Rebase the branch checked out where it has diverged from its remote.
+        #[arg(long, conflicts_with = "merge")]
+        rebase: bool,
+
+        /// Merge the remote's side into the branch checked out where it has diverged.
+        #[arg(long)]
+        merge: bool,
+    },
+
+    /// Fetch and fast-forward: bring here what the other machine pushed. Nothing is pushed.
+    Arrive {
+        #[command(flatten)]
+        which: Which,
+    },
+
+    /// Push everything, the mirrors too, and say what is still only on this machine.
+    Leave {
+        #[command(flatten)]
+        which: Which,
     },
 
     /// Find repositories and print them as projects for the configuration file.

@@ -33,20 +33,18 @@ Messages in English whatever the locale, since some are read; nothing to
 read from, so a question git would ask fails instead of waiting.
 */
 pub fn git(dir: &Path, args: &[&str]) -> Result<String> {
-    let out = Command::new(GIT)
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .env("LC_ALL", "C")
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(Stdio::null())
-        .output()
-        .with_context(|| format!("cannot run {GIT}"))?;
+    let out = command(dir).args(args).env("GIT_OPTIONAL_LOCKS", "0").output().with_context(|| format!("cannot run {GIT}"))?;
     if !out.status.success() {
         bail!("git {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_string())
+}
+
+/// git to be run in `dir`: in English, and with nobody to ask.
+pub fn command(dir: &Path) -> Command {
+    let mut command = Command::new(GIT);
+    command.arg("-C").arg(dir).env("LC_ALL", "C").env("GIT_TERMINAL_PROMPT", "0").stdin(Stdio::null());
+    command
 }
 
 /// The top directory of the work tree `dir` is in.

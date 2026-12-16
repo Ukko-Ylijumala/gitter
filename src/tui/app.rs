@@ -4,9 +4,12 @@
 /*!
 What the TUI keeps between frames, and what a key does to it: which
 projects are listed and in what order, where the cursor is, what is
-toggled. Nothing here draws or touches a repository.
+toggled, what was asked for and is waiting for a go-ahead. Nothing here
+draws or touches a repository: what is to be done to one is handed to
+the loop as an [Action].
 */
 
+use anyhow::Error;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use minitui::{
     Column, Filter, FilterOutcome, GridState, LineEditor, LogBuffer, LogLevel, LogScroll, Scroll, Sort, Toast, Width, is_ctrl_c,
@@ -17,16 +20,18 @@ use std::{
     sync::mpsc::Sender,
     time::{Duration, SystemTime},
 };
+use strum::{Display, EnumIter, IntoEnumIterator};
 
 use super::query;
 use crate::{
     askpass::Question,
-    config::{Config, Role},
-    inventory::Place,
+    config::{Config, OnDiverged, Project, Role},
+    inventory::{Place, RemoteInfo, role_of},
     report::{Report, Survey, against},
     state::State,
     status::{Against, Standing},
-    sweep::{Event, HostState, Job, JobState, Skip, plan},
+    sweep::{Event, HostState, Job, JobState, Kind, Skip, fetches, fetches_for},
+    sync::{Plan, Resolve, Want, Why, plan},
 };
 
 /// The columns before the hosts' and after them.
@@ -67,8 +72,39 @@ pub enum Action<'a> {
     Reread,
     /// Fetch these remotes.
     Fetch(Vec<Job<'a>>),
-    /// Call the fetch under way off.
+    /// Bring these projects and their remotes level: the plan was agreed to.
+    Sync(Errand<'a>),
+    /// Call what is under way off.
     Stop,
+    /// Something was toggled that the configuration is read with: read it again.
+    Reconfigure,
+}
+
+/// A sync that was asked for: of which projects, and how far it goes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Errand<'a> {
+    pub projects: Vec<&'a Project>,
+    pub want: Want,
+}
+
+/// What can be done with a branch that has diverged from its remote, the first what is offered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Display, EnumIter)]
+pub enum Diverged {
+    #[strum(serialize = "rebase: its commits onto the remote's")]
+    Rebase,
+    #[strum(serialize = "merge: the remote's side into it")]
+    Merge,
+    #[strum(serialize = "leave it as it is")]
+    Leave,
+}
+
+/// Something put to the user before anything is done.
+#[derive(Debug)]
+pub enum Dialog<'a> {
+    /// The branch checked out has diverged: what is to be done with it.
+    Diverged { errand: Errand<'a>, choice: Diverged },
+    /// What would be done, project by project: go, or not.
+    Plan { errand: Errand<'a>, plans: Vec<Plan<'a>>, scroll: Scroll },
 }
 
 /// Something ssh asks, and where the answer goes; none declines.
@@ -78,14 +114,20 @@ pub struct Asked {
     pub reply: Sender<Option<String>>,
 }
 
-/// How the fetch under way, or the last one, has gone so far.
+/// How what is under way, or was last, has gone so far.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Tally {
-    /// How many remotes it is of.
+    /// How many remotes are asked something.
     pub jobs: usize,
     pub fetched: usize,
+    pub pushed: usize,
     pub failed: usize,
     pub skipped: usize,
+    /// Steps of a sync that needed no remote: done, and not.
+    pub moved: usize,
+    pub stuck: usize,
+    /// What a sync left as it is, each thing for its reason.
+    pub left: usize,
 }
 
 /// The state of the main view.
@@ -118,9 +160,18 @@ pub struct App<'a> {
     pub hosts: HashMap<String, HostState>,
     /// Where the fetch of each remote is, or ended: by project and remote.
     pub jobs: HashMap<(String, String), JobState>,
-    /// Whether a fetch is under way.
+    /// Whether a fetch or a sync is under way, and whether it is a sync.
     pub sweeping: bool,
+    pub syncing: bool,
     pub tally: Tally,
+    /// The configuration as its files have it, without what was toggled here.
+    pub base: &'a Config,
+    /// A sync asked for, until the fetch that tells it what there is to do is over.
+    pending: Option<Errand<'a>>,
+    /// Whether what is under way was called off.
+    called_off: bool,
+    /// What is put to the user, when something is.
+    pub dialog: Option<Dialog<'a>>,
     /// What happened, line by line, and whether its pane is open.
     pub log: LogBuffer,
     pub log_open: bool,
@@ -136,7 +187,34 @@ pub struct App<'a> {
 impl Tally {
     /// How many of the jobs have ended, one way or another.
     pub fn ended(&self) -> usize {
-        self.fetched + self.failed + self.skipped
+        self.fetched + self.pushed + self.failed + self.skipped
+    }
+}
+
+impl Diverged {
+    /// The choice `by` places on, round the ends.
+    fn step(self, by: isize) -> Self {
+        let all: Vec<Self> = Self::iter().collect();
+        let at: isize = all.iter().position(|choice| *choice == self).unwrap_or(0) as isize;
+        all[(at + by).rem_euclid(all.len() as isize) as usize]
+    }
+
+    fn resolve(self) -> Option<Resolve> {
+        match self {
+            Self::Rebase => Some(Resolve::Rebase),
+            Self::Merge => Some(Resolve::Merge),
+            Self::Leave => None,
+        }
+    }
+}
+
+impl Dialog<'_> {
+    /// How many steps the plan has; none for another dialog.
+    pub fn steps(&self) -> usize {
+        match self {
+            Self::Plan { plans, .. } => plans.iter().map(|plan| plan.steps.len()).sum(),
+            Self::Diverged { .. } => 0,
+        }
     }
 }
 
@@ -202,7 +280,12 @@ impl<'a> App<'a> {
             hosts: HashMap::new(),
             jobs: HashMap::new(),
             sweeping: false,
+            syncing: false,
             tally: Tally::default(),
+            base: config,
+            pending: None,
+            called_off: false,
+            dialog: None,
             log: LogBuffer::new(LOG_LINES),
             log_open: false,
             log_scroll: LogScroll::new(),
@@ -410,6 +493,9 @@ impl<'a> App<'a> {
             }
             return Action::None;
         }
+        if self.dialog.is_some() {
+            return self.dialog_key(key);
+        }
         match self.filter.handle_key(key) {
             FilterOutcome::Changed | FilterOutcome::Cleared => {
                 self.arrange();
@@ -432,7 +518,16 @@ impl<'a> App<'a> {
             KeyCode::Char('r') => return Action::Reread,
             KeyCode::Char('f') => return self.fetch_selected(),
             KeyCode::Char('F') => return self.fetch_listed(),
-            KeyCode::Char('X') if self.sweeping => return Action::Stop,
+            KeyCode::Char('y') => return self.sync_selected(Want { held: true, resolve: self.resolve(), ..Want::SYNC }),
+            KeyCode::Char('Y') => return self.sync_listed(Want::SYNC),
+            KeyCode::Char('p') => return self.sync_selected(Want { held: true, ..Want::LEAVE }),
+            KeyCode::Char('P') => return self.sync_listed(Want::LEAVE),
+            KeyCode::Char('H') => return self.toggle_hold(),
+            KeyCode::Char('m') => return self.next_role(),
+            KeyCode::Char('X') if self.sweeping => {
+                self.called_off = true;
+                return Action::Stop;
+            }
             KeyCode::Char('L') => {
                 self.log_open = !self.log_open;
                 self.log_scroll.follow();
@@ -515,7 +610,7 @@ impl<'a> App<'a> {
     /// The remotes of the cursor's project to fetch: on a host's column those there, else all.
     fn fetch_selected(&mut self) -> Action<'a> {
         let Some(report) = self.selected() else { return Action::None };
-        let mut jobs: Vec<Job<'a>> = plan([report], None);
+        let mut jobs: Vec<Job<'a>> = fetches([report], None);
         if let Some(Col::Place(i)) = self.column() {
             let place: &Place = &self.survey.places[i];
             jobs.retain(|job| report.remotes_in(place).any(|remote| remote.name == job.remote));
@@ -526,12 +621,19 @@ impl<'a> App<'a> {
     /// Every remote of every project listed.
     fn fetch_listed(&mut self) -> Action<'a> {
         let listed = self.rows.iter().filter_map(|row| self.report(row));
-        self.fetch(plan(listed, None))
+        self.fetch(fetches(listed, None))
+    }
+
+    /// Whether something is under way, said if so: one thing at a time.
+    fn busy(&mut self) -> bool {
+        if self.sweeping {
+            self.toast.warn("something is under way: X calls it off");
+        }
+        self.sweeping
     }
 
     fn fetch(&mut self, jobs: Vec<Job<'a>>) -> Action<'a> {
-        if self.sweeping {
-            self.toast.warn("a fetch is under way: X calls it off");
+        if self.busy() {
             return Action::None;
         }
         if jobs.is_empty() {
@@ -546,11 +648,28 @@ impl<'a> App<'a> {
         for job in jobs {
             self.jobs.remove(&(job.project.name.clone(), job.remote.clone()));
         }
+        self.begin(false);
+        self.tally.jobs = jobs.len();
+        self.log.info(format!("fetching {}", remotes(jobs.len())));
+    }
+
+    /// The sync of `errand` begins.
+    pub fn begin_sync(&mut self, errand: &Errand) {
+        self.jobs.retain(|(project, _), _| !errand.projects.iter().any(|asked| asked.name == *project));
+        self.begin(true);
+        self.log.info(match errand.projects.as_slice() {
+            [one] => format!("syncing {}", one.name),
+            many => format!("syncing {} projects", many.len()),
+        });
+    }
+
+    fn begin(&mut self, syncing: bool) {
         self.hosts.clear();
         self.last_prompt = None;
         self.sweeping = true;
-        self.tally = Tally { jobs: jobs.len(), ..Tally::default() };
-        self.log.info(format!("fetching {}", remotes(jobs.len())));
+        self.syncing = syncing;
+        self.called_off = false;
+        self.tally = Tally::default();
     }
 
     /// Something happened in the fetch under way.
@@ -571,21 +690,42 @@ impl<'a> App<'a> {
                 }
                 self.hosts.insert(host, state);
             }
-            Event::Job { project, remote, state } => {
-                match &state {
-                    JobState::Done(brought) => {
+            Event::Job { project, remote, kind, state } => {
+                match (&state, kind) {
+                    (JobState::Done(brought), Kind::Fetch) => {
                         self.tally.fetched += 1;
                         let what: &str = if brought.is_empty() { "nothing new" } else { brought };
                         self.log.info(format!("{project}/{remote}: {what}"));
                     }
-                    JobState::Failed(why) => {
-                        self.tally.failed += 1;
-                        self.log.error(format!("{project}/{remote}: {why}"));
+                    (JobState::Done(took), Kind::Push) => {
+                        self.tally.pushed += 1;
+                        self.log.info(match took.is_empty() {
+                            true => format!("{project}/{remote}: had it all"),
+                            false => format!("{project}/{remote}: pushed {took}"),
+                        });
                     }
-                    JobState::Skipped(_) => self.tally.skipped += 1,
-                    JobState::Queued | JobState::Running => {}
+                    (JobState::Failed(why), _) => {
+                        self.tally.failed += 1;
+                        self.log.error(format!("{project}/{remote}: {kind} failed: {why}"));
+                    }
+                    (JobState::Skipped(_), _) => self.tally.skipped += 1,
+                    // what a sync pushes is known only as it goes
+                    (JobState::Queued, _) if self.syncing => self.tally.jobs += 1,
+                    (JobState::Queued | JobState::Running, _) => {}
                 }
                 self.jobs.insert((project.to_string(), remote), state);
+            }
+            Event::Did { project, what, failed: None } => {
+                self.tally.moved += 1;
+                self.log.info(format!("{project}: {what}"));
+            }
+            Event::Did { project, what, failed: Some(why) } => {
+                self.tally.stuck += 1;
+                self.log.error(format!("{project}: {what}: failed: {why}"));
+            }
+            Event::Left(left) => {
+                self.tally.left += 1;
+                self.log.warn(format!("{}: left: {left}", left.project.name));
             }
             Event::Read(report) => {
                 let name: &str = &report.project().name;
@@ -599,28 +739,228 @@ impl<'a> App<'a> {
         }
     }
 
-    /// The fetch is over: say how it went, and what it could not find out.
+    /// What was under way is over: say how it went, and go on to what waited for it.
     fn end_sweep(&mut self) {
         self.sweeping = false;
-        let Tally { fetched, failed, skipped, .. } = self.tally;
-        let mut word: String = format!("{fetched} fetched");
-        if failed > 0 {
-            word.push_str(&format!(", {failed} failed"));
-        }
-        if skipped > 0 {
-            word.push_str(&format!(", {skipped} passed over"));
-        }
+        let tally: Tally = self.tally;
+        let failed: usize = tally.failed + tally.stuck;
+        let counted = [
+            (tally.fetched, "fetched"),
+            (tally.moved, "updated here"),
+            (tally.pushed, "pushed"),
+            (failed, "failed"),
+            (tally.left, "left as they are"),
+            (tally.skipped, "passed over"),
+        ];
+        // a fetch says how many it fetched though that is none
+        let said = |(n, word): &(usize, &str)| *n > 0 || (!self.syncing && *word == "fetched");
+        let parts: Vec<String> = counted.iter().filter(|part| said(part)).map(|(n, word)| format!("{n} {word}")).collect();
+        let mut word: String = if parts.is_empty() { "nothing was to be done".to_string() } else { parts.join(", ") };
         let stranded: usize = self.survey.reports.iter().filter(|report| self.stranded(report)).count();
         if stranded > 0 {
             word.push_str(&format!("; {stranded} with work only a host that is offline would get"));
         }
-        let level: LogLevel = match (failed, skipped + stranded) {
+        if self.called_off {
+            word.push_str("; called off");
+        }
+        let level: LogLevel = match (failed, tally.skipped + tally.left + stranded) {
             (0, 0) => LogLevel::Info,
             (0, _) => LogLevel::Warn,
             _ => LogLevel::Error,
         };
         self.log.push(level, word.clone());
         self.toast.show(level, word);
+        self.syncing = false;
+
+        if let Some(errand) = self.pending.take()
+            && !self.called_off
+        {
+            self.propose(errand);
+        }
+    }
+
+    /* ===== syncing ========================================================= */
+
+    /// What is done with a diverged branch without asking, by the configuration; none: it is asked.
+    fn resolve(&self) -> Option<Resolve> {
+        match self.config.settings.on_diverged {
+            OnDiverged::Ask => None,
+            OnDiverged::Rebase => Some(Resolve::Rebase),
+            OnDiverged::Merge => Some(Resolve::Merge),
+        }
+    }
+
+    /// The project's remote under the cursor, when the cursor is on a host's column: the first there.
+    fn remote_at_cursor(&self) -> Option<Option<&RemoteInfo>> {
+        let (Some(report), Some(Col::Place(i))) = (self.selected(), self.column()) else { return None };
+        Some(report.remotes_in(&self.survey.places[i]).next())
+    }
+
+    /// The cursor's project as `want` has it; on a host's column, with its remote there and no other.
+    fn sync_selected(&mut self, want: Want) -> Action<'a> {
+        let Some(report) = self.selected() else { return Action::None };
+        let project: &'a Project = report.project();
+        let remote: Option<String> = match self.remote_at_cursor() {
+            Some(None) => {
+                self.toast.info("no remote of the project there");
+                return Action::None;
+            }
+            Some(Some(remote)) => Some(remote.name.clone()),
+            None => None,
+        };
+        self.start(Errand { projects: vec![project], want: Want { remote, ..want } })
+    }
+
+    /// Every project listed as `want` has it.
+    fn sync_listed(&mut self, want: Want) -> Action<'a> {
+        let projects: Vec<&'a Project> = self.rows.iter().filter_map(|row| self.report(row)).map(Report::project).collect();
+        self.start(Errand { projects, want })
+    }
+
+    /// The report of the project called `name`.
+    fn report_of(&self, name: &str) -> Option<&Report<'a>> {
+        self.survey.reports.iter().find(|report| report.project().name == name)
+    }
+
+    /// A sync is asked for: first the fetch that tells what there is to do.
+    fn start(&mut self, mut errand: Errand<'a>) -> Action<'a> {
+        if self.busy() {
+            return Action::None;
+        }
+        errand.projects.retain(|project| self.report_of(&project.name).is_some_and(|report| report.standing().is_some()));
+        let jobs: Vec<Job<'a>> = fetches_for(errand.projects.iter().filter_map(|project| self.report_of(&project.name)), &errand.want);
+        if jobs.is_empty() {
+            self.toast.info("no remote to sync with there");
+            return Action::None;
+        }
+        self.pending = Some(errand);
+        Action::Fetch(jobs)
+    }
+
+    /// The plans of the projects of `errand` that have anything in them, as the projects stand.
+    fn plans(&self, errand: &Errand<'a>) -> Vec<Plan<'a>> {
+        let reports = errand.projects.iter().filter_map(|project| self.report_of(&project.name));
+        reports.map(|report| plan(report, &errand.want)).filter(|plan| !plan.is_empty()).collect()
+    }
+
+    /**
+    What `errand` comes to is known: put it to the user. One project
+    whose branch has diverged, and nothing said of what to do then, is
+    asked about first.
+    */
+    pub fn propose(&mut self, errand: Errand<'a>) {
+        let undecided = |plan: &Plan| plan.left.iter().any(|left| left.why == Why::Diverged);
+        let ask: bool = errand.projects.len() == 1 && errand.want.pull && errand.want.resolve.is_none();
+        match ask && self.plans(&errand).iter().any(undecided) {
+            true => self.dialog = Some(Dialog::Diverged { errand, choice: Diverged::Rebase }),
+            false => self.propose_plan(errand),
+        }
+    }
+
+    fn propose_plan(&mut self, errand: Errand<'a>) {
+        let plans: Vec<Plan> = self.plans(&errand);
+        if plans.iter().all(|plan| plan.steps.is_empty()) {
+            let left: Vec<String> = plans.iter().flat_map(|plan| &plan.left).map(|left| format!("{}: left: {left}", left.project.name)).collect();
+            match left.len() {
+                0 => self.toast.info("nothing to do: all is level"),
+                n => self.toast.warn(format!("nothing to do; {n} left as they are (L: the log says why)")),
+            }
+            left.into_iter().for_each(|line| self.log.warn(line));
+            return;
+        }
+        self.dialog = Some(Dialog::Plan { errand, plans, scroll: Scroll::new() });
+    }
+
+    /// A key while something is put to the user.
+    fn dialog_key(&mut self, key: KeyEvent) -> Action<'a> {
+        let Some(dialog) = self.dialog.take() else { return Action::None };
+        match (dialog, key.code) {
+            (_, KeyCode::Esc | KeyCode::Char('n' | 'q')) => self.toast.info("nothing done"),
+            (Dialog::Plan { errand, .. }, KeyCode::Enter | KeyCode::Char('y')) => return Action::Sync(errand),
+            // with the pushes or without: what is fetched and fast-forwarded stays
+            (Dialog::Plan { mut errand, plans, scroll }, KeyCode::Char('p')) if errand.want.pull => {
+                errand.want.push = !errand.want.push;
+                let other: Vec<Plan> = self.plans(&errand);
+                match other.iter().all(|plan| plan.steps.is_empty()) {
+                    true => {
+                        errand.want.push = !errand.want.push;
+                        self.toast.info("there is nothing but pushes to do");
+                        self.dialog = Some(Dialog::Plan { errand, plans, scroll });
+                    }
+                    false => self.dialog = Some(Dialog::Plan { errand, plans: other, scroll: Scroll::new() }),
+                }
+            }
+            (Dialog::Plan { errand, plans, mut scroll }, _) => {
+                _ = scroll.key(key);
+                self.dialog = Some(Dialog::Plan { errand, plans, scroll });
+            }
+            (Dialog::Diverged { mut errand, choice }, KeyCode::Enter) => {
+                errand.want.resolve = choice.resolve();
+                self.propose_plan(errand);
+            }
+            (Dialog::Diverged { errand, choice }, code) => {
+                let by: isize = match code {
+                    KeyCode::Up | KeyCode::Char('k') => -1,
+                    KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => 1,
+                    _ => 0,
+                };
+                self.dialog = Some(Dialog::Diverged { errand, choice: choice.step(by) });
+            }
+        }
+        Action::None
+    }
+
+    /* ===== toggles ========================================================= */
+
+    /// Say what could not be written down, where it will be seen.
+    fn not_kept(&mut self, error: Error) -> Action<'a> {
+        self.log.error(format!("not written down: {error:#}"));
+        self.toast.error("that could not be written down (L: the log says why)");
+        Action::None
+    }
+
+    /// Hold the cursor's project, or let it go: written to the state file, not the configuration.
+    fn toggle_hold(&mut self) -> Action<'a> {
+        if self.busy() {
+            return Action::None;
+        }
+        let Some(project) = self.selected().map(Report::project) else { return Action::None };
+        let hold: bool = !project.hold;
+        if let Err(e) = self.state.set_hold(&project.name, hold) {
+            return self.not_kept(e);
+        }
+        self.toast.info(match hold {
+            true => format!("{}: held, and not pushed when everything is", project.name),
+            false => format!("{}: no longer held", project.name),
+        });
+        Action::Reconfigure
+    }
+
+    /// The next role for the remote under the cursor: sync, mirror, ignore, and round.
+    fn next_role(&mut self) -> Action<'a> {
+        if self.busy() {
+            return Action::None;
+        }
+        let Some(Some(remote)) = self.remote_at_cursor() else {
+            self.toast.info("on a host's column, m gives the remote there another role");
+            return Action::None;
+        };
+        let Some(report) = self.selected() else { return Action::None };
+        let (project, name): (&Project, String) = (report.project(), remote.name.clone());
+        let role: Role = match remote.role {
+            Role::Sync => Role::Mirror,
+            Role::Mirror => Role::Ignore,
+            Role::Ignore => Role::Sync,
+        };
+        // the role the configuration gives it is not written down as another
+        let names: Vec<&str> = report.item.checkout.remotes().iter().map(|remote| remote.name.as_str()).collect();
+        let upstream: Option<&str> = report.head().and_then(|head| head.upstream.as_deref());
+        let configured: Option<Role> = self.base.project(&project.name).map(|base| role_of(base, &name, upstream, &names));
+        if let Err(e) = self.state.set_role(&project.name, &name, (configured != Some(role)).then_some(role)) {
+            return self.not_kept(e);
+        }
+        self.toast.info(format!("{}/{name}: {role}", project.name));
+        Action::Reconfigure
     }
 
     /// Whether the project has work, and every remote it is synced with was passed over as offline.
@@ -701,7 +1041,7 @@ impl<'a> App<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tui::fake;
+    use crate::{inventory::Checkout, tui::fake};
 
     fn press<'a>(app: &mut App<'a>, code: KeyCode) -> Action<'a> {
         app.key(KeyEvent::new(code, KeyModifiers::NONE))
@@ -902,7 +1242,7 @@ mod tests {
     }
 
     fn job_event(project: &'static str, remote: &str, state: JobState) -> Event<'static> {
-        Event::Job { project, remote: remote.to_string(), state }
+        Event::Job { project, remote: remote.to_string(), kind: Kind::Fetch, state }
     }
 
     #[test]
@@ -960,18 +1300,18 @@ mod tests {
             let remote: &str = if project == "gamma" { "origin" } else { "backup" };
             app.sweep_event(job_event(project, remote, JobState::Skipped(Skip::Offline)));
         }
-        assert_eq!(app.tally, Tally { jobs: 4, fetched: 1, failed: 1, skipped: 2 });
+        assert_eq!(app.tally, Tally { jobs: 4, fetched: 1, failed: 1, skipped: 2, ..Tally::default() });
         assert_eq!(app.tally.ended(), 4);
 
         app.sweep_event(Event::Finished);
         assert!(!app.sweeping);
         // gamma is behind, and the only remote it is synced with was not reached
         let word: &str = app.toast.get().unwrap().1;
-        assert_eq!(word, "1 fetched, 1 failed, 2 passed over; 1 with work only a host that is offline would get");
+        assert_eq!(word, "1 fetched, 1 failed, 2 passed over; 1 with work only a host that is offline would get; called off");
         let logged: Vec<String> = app.log.with(|entries| entries.iter().map(|entry| entry.msg.clone()).collect());
         assert_eq!(logged[0], "fetching 4 remotes");
         assert!(logged.contains(&"git.example.org: offline (no answer)".to_string()), "{logged:#?}");
-        assert!(logged.contains(&"beta/origin: bad object".to_string()));
+        assert!(logged.contains(&"beta/origin: fetch failed: bad object".to_string()));
     }
 
     #[test]
@@ -1037,6 +1377,176 @@ mod tests {
         assert_eq!(app.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)), Action::Quit);
         app.asked = None;
         assert!(answer.recv().is_err());
+    }
+
+    /// Press `key`, which asks for a sync: the fetch it begins with, run to its end with nothing new found.
+    fn fetched_for<'a>(app: &mut App<'a>, key: char) -> Vec<String> {
+        let jobs: Vec<Job> = match press(app, KeyCode::Char(key)) {
+            Action::Fetch(jobs) => jobs,
+            other => panic!("no fetch first: {other:?}"),
+        };
+        app.begin_sweep(&jobs);
+        app.sweep_event(Event::Finished);
+        jobs.iter().map(|job| format!("{}/{}", job.project.name, job.remote)).collect()
+    }
+
+    /// The plan that is up, in words: what is done, and how many things are left.
+    fn plan_up(app: &App) -> (Vec<String>, usize) {
+        let Some(Dialog::Plan { plans, .. }) = &app.dialog else { panic!("no plan: {:?}", app.dialog) };
+        let steps = plans.iter().flat_map(|plan| &plan.steps).map(|step| format!("{}: {step}", step.project.name)).collect();
+        (steps, plans.iter().map(|plan| plan.left.len()).sum())
+    }
+
+    #[test]
+    fn a_sync_fetches_then_shows_its_plan_and_goes_when_that_is_agreed_to() {
+        let config = fake::config();
+        let state = State::default();
+        let mut app = App::new(&config, fake::survey(&config), &state);
+        // what is synced with, of what is listed and cloned: no mirror, nothing hidden
+        assert_eq!(fetched_for(&mut app, 'Y'), ["gamma/origin", "alpha/origin", "beta/origin"]);
+        let both = ["gamma: master: fast-forward 4 from origin", "beta: main: push 1 to origin"].map(String::from);
+        assert_eq!(plan_up(&app), (both.to_vec(), 1), "and gamma's other branch has diverged");
+        assert_eq!(app.dialog.as_ref().map(Dialog::steps), Some(2));
+
+        // the keys are the plan's: without the pushes, and with them again
+        assert_eq!(press(&mut app, KeyCode::Char('p')), Action::None);
+        assert_eq!(plan_up(&app).0, ["gamma: master: fast-forward 4 from origin"]);
+        _ = press(&mut app, KeyCode::Char('p'));
+        assert_eq!(plan_up(&app).0, both);
+        assert_eq!(press(&mut app, KeyCode::Char('F')), Action::None);
+        assert!(app.dialog.is_some());
+
+        let Action::Sync(errand) = press(&mut app, KeyCode::Enter) else { panic!("no go") };
+        let names: Vec<&str> = errand.projects.iter().map(|project| project.name.as_str()).collect();
+        assert_eq!((names, &errand.want), (vec!["gamma", "alpha", "beta"], &Want::SYNC));
+        assert!(app.dialog.is_none());
+
+        app.begin_sync(&errand);
+        assert!(app.sweeping && app.syncing);
+        assert_eq!(press(&mut app, KeyCode::Char('H')), Action::None, "nothing is toggled under a sync");
+        app.sweep_event(Event::Did { project: "gamma", what: "master: fast-forwarded 4 from origin".to_string(), failed: None });
+        let push = |state: JobState| Event::Job { project: "beta", remote: "origin".to_string(), kind: Kind::Push, state };
+        app.sweep_event(push(JobState::Queued));
+        assert_eq!((app.tally.jobs, app.tally.ended()), (1, 0));
+        app.sweep_event(push(JobState::Done("main".to_string())));
+        let left = plan(&app.survey.reports[0], &Want::SYNC).left.remove(0);
+        app.sweep_event(Event::Left(left));
+        app.sweep_event(Event::Finished);
+        assert!(!app.sweeping && !app.syncing && app.dialog.is_none());
+        assert_eq!(app.toast.get().unwrap().1, "1 updated here, 1 pushed, 1 left as they are");
+        let logged: Vec<String> = app.log.with(|entries| entries.iter().map(|entry| entry.msg.clone()).collect());
+        for line in ["syncing 3 projects", "beta/origin: pushed main", "gamma: left: topic on origin: diverged, and not checked out"] {
+            assert!(logged.contains(&line.to_string()), "{line}: {logged:#?}");
+        }
+    }
+
+    #[test]
+    fn a_push_goes_everywhere_or_to_the_remote_under_the_cursor() {
+        let config = fake::config();
+        let state = State::default();
+        let mut app = App::new(&config, fake::survey(&config), &state);
+        _ = press(&mut app, KeyCode::Down);
+        assert_eq!(fetched_for(&mut app, 'p'), ["alpha/origin", "alpha/backup"]);
+        assert_eq!(plan_up(&app), (vec!["alpha: main: push 3 to backup".to_string()], 0));
+        assert_eq!(press(&mut app, KeyCode::Char('p')), Action::None, "a push has no pushes to leave out");
+        assert_eq!(plan_up(&app).0.len(), 1);
+        assert_eq!(press(&mut app, KeyCode::Esc), Action::None);
+        assert!(app.dialog.is_none());
+
+        // on a host's column: the remote there, and no other
+        for _ in 0..4 {
+            _ = press(&mut app, KeyCode::Right);
+        }
+        assert_eq!(fetched_for(&mut app, 'y'), ["alpha/origin"]);
+        assert!(app.dialog.is_none());
+        assert_eq!(app.toast.get().unwrap().1, "nothing to do: all is level");
+        _ = press(&mut app, KeyCode::Right);
+        assert_eq!(fetched_for(&mut app, 'y'), ["alpha/backup"]);
+        let Some(Dialog::Plan { errand, .. }) = &app.dialog else { panic!("no plan") };
+        assert_eq!(errand.want, Want { remote: Some("backup".to_string()), held: true, ..Want::SYNC });
+        assert_eq!(plan_up(&app).0, ["alpha: main: push 3 to backup"]);
+        _ = press(&mut app, KeyCode::Char('n'));
+
+        // nothing of the project there
+        _ = press(&mut app, KeyCode::Down);
+        assert_eq!(press(&mut app, KeyCode::Char('y')), Action::None);
+        assert_eq!(app.toast.get().unwrap().1, "no remote of the project there");
+        // everything listed, everywhere
+        assert_eq!(fetched_for(&mut app, 'P'), ["gamma/origin", "alpha/origin", "alpha/backup", "beta/origin"]);
+        assert_eq!(plan_up(&app), (vec!["alpha: main: push 3 to backup".to_string(), "beta: main: push 1 to origin".to_string()], 1));
+    }
+
+    #[test]
+    fn a_sync_whose_fetch_was_called_off_goes_no_further() {
+        let config = fake::config();
+        let state = State::default();
+        let mut app = App::new(&config, fake::survey(&config), &state);
+        let Action::Fetch(jobs) = press(&mut app, KeyCode::Char('Y')) else { panic!("no fetch") };
+        app.begin_sweep(&jobs);
+        assert_eq!(press(&mut app, KeyCode::Char('Y')), Action::None, "one thing at a time");
+        assert_eq!(press(&mut app, KeyCode::Char('X')), Action::Stop);
+        app.sweep_event(Event::Finished);
+        assert!(app.dialog.is_none());
+        assert!(app.toast.get().unwrap().1.ends_with("; called off"));
+        // and the next fetch is only a fetch
+        let Action::Fetch(jobs) = press(&mut app, KeyCode::Char('F')) else { panic!("no fetch") };
+        app.begin_sweep(&jobs);
+        app.sweep_event(Event::Finished);
+        assert!(app.dialog.is_none());
+    }
+
+    #[test]
+    fn a_branch_that_has_diverged_is_asked_about_and_left_unless_told() {
+        let config = fake::config();
+        let state = State::default();
+        let mut app = App::new(&config, fake::diverged(&config), &state);
+        assert_eq!(fetched_for(&mut app, 'y'), ["gamma/origin"]);
+        assert!(matches!(app.dialog, Some(Dialog::Diverged { choice: Diverged::Rebase, .. })), "{:?}", app.dialog);
+        _ = press(&mut app, KeyCode::Up);
+        assert!(matches!(app.dialog, Some(Dialog::Diverged { choice: Diverged::Leave, .. })));
+        _ = press(&mut app, KeyCode::Down);
+        assert_eq!(press(&mut app, KeyCode::Enter), Action::None);
+        assert_eq!(plan_up(&app), (vec!["gamma: main: rebase onto origin/main".to_string(), "gamma: main: push 2 to origin".to_string()], 0));
+        let Action::Sync(errand) = press(&mut app, KeyCode::Char('y')) else { panic!("no go") };
+        assert_eq!(errand.want.resolve, Some(Resolve::Rebase));
+
+        // left as it is: nothing to do, and the log says what was left
+        _ = fetched_for(&mut app, 'y');
+        _ = press(&mut app, KeyCode::Up);
+        _ = press(&mut app, KeyCode::Enter);
+        assert!(app.dialog.is_none());
+        assert_eq!(app.toast.get().unwrap().1, "nothing to do; 1 left as they are (L: the log says why)");
+        let last: String = app.log.with(|entries| entries.back().unwrap().msg.clone());
+        assert_eq!(last, "gamma: left: main on origin: diverged: a rebase or a merge is yours to choose");
+
+        // many at once: nobody is asked, and it is left
+        _ = fetched_for(&mut app, 'Y');
+        assert_eq!(plan_up(&app), (vec!["beta: main: push 1 to origin".to_string()], 1));
+    }
+
+    #[test]
+    fn what_is_toggled_goes_to_the_state_and_the_configuration_is_read_again() {
+        let config = fake::config();
+        let state = State::default();
+        let mut app = App::new(&config, fake::survey(&config), &state);
+        assert_eq!(press(&mut app, KeyCode::Char('H')), Action::Reconfigure);
+        assert_eq!((state.hold("gamma"), state.hold("alpha")), (Some(true), None));
+        assert_eq!(app.toast.get().unwrap().1, "gamma: held, and not pushed when everything is");
+
+        assert_eq!(press(&mut app, KeyCode::Char('m')), Action::None, "off a host's column there is no remote to mean");
+        _ = press(&mut app, KeyCode::Down);
+        for _ in 0..5 {
+            _ = press(&mut app, KeyCode::Right);
+        }
+        assert_eq!(press(&mut app, KeyCode::Char('m')), Action::Reconfigure);
+        assert_eq!(state.role("alpha", "backup"), Some(Role::Ignore), "a mirror, then ignored");
+        assert_eq!(app.toast.get().unwrap().1, "alpha/backup: ignore");
+
+        // round to what the configuration makes of it: that is not written down as a role given here
+        let Checkout::Ready { remotes, .. } = &mut app.survey.reports[1].item.checkout else { panic!("not cloned") };
+        remotes[1].role = Role::Sync;
+        assert_eq!(press(&mut app, KeyCode::Char('m')), Action::Reconfigure);
+        assert_eq!(state.role("alpha", "backup"), None);
     }
 
     #[test]

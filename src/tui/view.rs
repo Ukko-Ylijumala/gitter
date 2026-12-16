@@ -7,7 +7,8 @@ of the project the cursor is on, the filter and the status line.
 */
 
 use minitui::{
-    Column, GridTable, HelpPopup, InputDialog, KeyHints, LogView, Stamp, StatusBar, TableRow, pill, timesince::UtcOffset,
+    Column, ConfirmDialog, GridTable, HelpPopup, InputDialog, KeyHints, LogView, Stamp, StatusBar, TableRow, pill,
+    timesince::UtcOffset,
 };
 use ratatui::{
     Frame,
@@ -17,8 +18,9 @@ use ratatui::{
     widgets::{Block, Paragraph, Wrap},
 };
 use std::time::{Duration, SystemTime};
+use strum::IntoEnumIterator;
 
-use super::app::{App, Col, Row, columns};
+use super::app::{App, Col, Dialog, Diverged, Errand, Row, columns};
 use crate::{
     config::Role,
     inventory::{Checkout, Place, RemoteInfo},
@@ -26,6 +28,7 @@ use crate::{
     report::{NONE, Report, against, age, ago, committed},
     status::{Against, Branch, Standing, Status},
     sweep::{HostState, JobState, Skip},
+    sync::{Act, Plan},
 };
 
 /* ===== consts ============================================================== */
@@ -66,12 +69,20 @@ const BADGE: Style = Style::new().fg(Color::Black).bg(Color::Cyan);
 const BUSY: Style = Style::new().fg(Color::Black).bg(Color::Yellow);
 const LABEL: Style = Style::new().fg(Color::DarkGray);
 
+/// Under a plan, and under the question of a diverged branch.
+static PLAN_KEYS: &str = "Enter go · p with or without the pushes · Esc not now";
+static PUSH_KEYS: &str = "Enter go · Esc not now";
+static DIVERGED_KEYS: &str = "↑ ↓ choose · Enter go on · Esc not now";
+
 static HINTS: &[(&str, &str)] = &[
     ("?", "help"),
     ("q", "quit"),
     ("/", "filter"),
+    ("y", "sync"),
+    ("Y", "sync all"),
     ("f", "fetch"),
     ("F", "fetch all"),
+    ("p", "push"),
     ("s", "sort"),
     ("L", "log"),
     ("!", "attention"),
@@ -102,7 +113,19 @@ static HELP: &str = "\
  f               fetch the project's remotes; on a host's column
                    only its remote there
  F               fetch every remote of every project listed
- X               call the fetch under way off
+ y               sync the project: fetch, fast-forward what is
+                   behind, push what is ahead; on a host's column
+                   with its remote there only
+ Y               sync every project listed; mirrors are not pushed
+                   to, nor projects that are held
+ p               push the project everywhere, its mirrors too; on
+                   a host's column to its remote there
+ P               push every project listed everywhere: before
+                   leaving this machine
+ H               hold the project, or let it go
+ m               on a host's column: the remote there synced with,
+                   a mirror, ignored
+ X               call what is under way off
  L               the log; PgUp PgDn move it while it is open
  ?  F1           this help
  q  Ctrl-C       quit
@@ -113,13 +136,20 @@ static HELP: &str = "\
  ↑n↓m            both: diverged
  absent          the remote has no such branch
  m               a mirror: pushed to, never merged from
+ held            not pushed when everything is, only when asked
  faint           as of a fetch older than the configuration allows
  · ⟳ ✗           the remote's fetch waits, runs, failed
  ⊘ ✗ on a host   it was not reached; it lets nobody in
 
  All of it as of the last fetch of each remote. A host is asked
  once whether it is there before any of its remotes is; ssh asks
- for a key's passphrase once, and the key stays in the agent.";
+ for a key's passphrase once, and the key stays in the agent.
+
+ A sync shows what it would do before it does any of it. Nothing
+ is forced: a branch that has diverged is left until a rebase or
+ a merge is chosen for it, and one that ends in conflicts is put
+ back as it was. What H and m toggle is kept in the state file;
+ the configuration file is not written to.";
 
 /* ===== the frame =========================================================== */
 
@@ -150,6 +180,20 @@ pub fn draw(frame: &mut Frame, app: &mut App, now: SystemTime) {
     if let Some(scroll) = &mut app.help {
         frame.render_stateful_widget(HelpPopup::new(HELP).style(Color::Cyan), frame.area(), scroll);
     }
+    match &mut app.dialog {
+        Some(Dialog::Plan { errand, plans, scroll }) => {
+            let popup = HelpPopup::new(plan_text(plans)).title(plan_title(errand)).style(Color::Yellow).footer(match errand.want.pull {
+                true => PLAN_KEYS,
+                false => PUSH_KEYS,
+            });
+            frame.render_stateful_widget(popup, frame.area(), scroll);
+        }
+        Some(Dialog::Diverged { errand, choice }) => {
+            let dialog = ConfirmDialog::new("diverged", diverged_text(errand, *choice)).hint(DIVERGED_KEYS).style(Color::Yellow);
+            frame.render_widget(dialog, frame.area());
+        }
+        None => {}
+    }
     if let Some(asked) = &app.asked {
         let title: &str = if asked.question.secret { "ssh asks, and what is typed is not shown" } else { "ssh asks" };
         let again: Option<&str> = app.asked_again.then_some("that was not it: ssh asks again");
@@ -157,6 +201,66 @@ pub fn draw(frame: &mut Frame, app: &mut App, now: SystemTime) {
             InputDialog::new(title, asked.question.prompt.as_str(), &app.answer).error(again).hint("Enter answers, Esc declines");
         frame.render_widget(dialog, frame.area());
     }
+}
+
+/// What a plan is of, for the head of its dialog.
+fn plan_title(errand: &Errand) -> String {
+    let what: &str = match (errand.want.pull, errand.want.push) {
+        (true, true) => "sync",
+        (true, false) => "fetch and fast-forward",
+        (false, _) => "push",
+    };
+    match (errand.projects.as_slice(), &errand.want.remote) {
+        ([one], Some(remote)) => format!("{what} {} with {remote}", one.name),
+        ([one], None) => format!("{what} {}", one.name),
+        (many, _) => format!("{what} {} projects", many.len()),
+    }
+}
+
+/// The plans, a project a heading: what is done in the colour of what it is, what is left faint.
+fn plan_text(plans: &[Plan]) -> Text<'static> {
+    let mut lines: Vec<Line> = Vec::new();
+    let (mut steps, mut left): (usize, usize) = (0, 0);
+    for plan in plans {
+        let Some(project) = plan.steps.first().map(|step| step.project).or(plan.left.first().map(|left| left.project)) else { continue };
+        lines.push(Line::styled(project.name.clone(), BOLD));
+        for step in &plan.steps {
+            let style: Style = match step.act {
+                Act::FastForward => BEHIND,
+                Act::Push => AHEAD,
+                Act::Rebase | Act::Merge => BAD,
+            };
+            lines.push(Line::styled(format!("  {step}"), style));
+        }
+        for item in &plan.left {
+            lines.push(Line::styled(format!("  left: {item}"), DIM));
+        }
+        steps += plan.steps.len();
+        left += plan.left.len();
+    }
+    lines.push(Line::default());
+    lines.push(Line::raw(match left {
+        0 => format!("{steps} to do"),
+        _ => format!("{steps} to do, {left} left as they are"),
+    }));
+    Text::from(lines)
+}
+
+/// The question of a branch that has diverged, with the choice marked.
+fn diverged_text(errand: &Errand, choice: Diverged) -> Text<'static> {
+    let name: &str = errand.projects.first().map_or("", |project| project.name.as_str());
+    let mut lines: Vec<Line> = vec![
+        Line::raw(format!("The branch checked out of {name} and its remote each have")),
+        Line::raw("commits the other lacks."),
+        Line::default(),
+    ];
+    for option in Diverged::iter() {
+        lines.push(match option == choice {
+            true => Line::styled(format!("▸ {option}"), BOLD),
+            false => Line::raw(format!("  {option}")),
+        });
+    }
+    Text::from(lines)
 }
 
 /// The top line: the name, how many projects, what of them is listed.
@@ -180,7 +284,11 @@ fn header(app: &App) -> Line<'static> {
 /// The bottom line: the last word, the keys, how old what is shown is.
 fn status_bar<'a>(app: &'a App, now: SystemTime) -> StatusBar<'a> {
     let left: Line = match (app.sweeping, app.toast.line(), app.reading) {
-        (true, _, _) => Line::from(pill(format!("fetching {}/{}", app.tally.ended(), app.tally.jobs), BUSY)),
+        (true, _, _) if app.syncing && app.tally.jobs == 0 => Line::from(pill("syncing", BUSY)),
+        (true, _, _) => {
+            let what: &str = if app.syncing { "pushing" } else { "fetching" };
+            Line::from(pill(format!("{what} {}/{}", app.tally.ended(), app.tally.jobs), BUSY))
+        }
         (false, Some(line), _) => line,
         (false, None, true) => Line::from(pill("reading", BUSY)),
         (false, None, false) => Line::default(),
@@ -419,7 +527,7 @@ fn detail(app: &App, report: &Report, place: Option<&Place>, now: SystemTime) ->
                 Some(JobState::Skipped(Skip::Stopped)) => {}
                 Some(JobState::Skipped(skip)) => fetched.push(Span::styled(format!("  passed over: its host is {skip}"), WARN)),
                 Some(JobState::Queued) => fetched.push(Span::styled("  waiting", DIM)),
-                Some(JobState::Running) => fetched.push(Span::styled("  fetching", AHEAD)),
+                Some(JobState::Running) => fetched.push(Span::styled("  being asked", AHEAD)),
                 Some(JobState::Done(_)) | None => {}
             }
             lines.push(Line::from(fetched));
@@ -461,7 +569,7 @@ mod tests {
     use crate::{
         askpass::Question,
         state::State,
-        sweep::Event,
+        sweep::{Event, Kind},
         tui::{
             app::{Action, Asked},
             fake,
@@ -576,7 +684,7 @@ mod tests {
         let config = fake::config();
         let state = State::default();
         let mut app = App::new(&config, fake::survey(&config), &state);
-        let job = |project: &'static str, remote: &str, state: JobState| Event::Job { project, remote: remote.to_string(), state };
+        let job = |project: &'static str, remote: &str, state: JobState| Event::Job { project, remote: remote.to_string(), kind: Kind::Fetch, state };
         let jobs = match app.key(KeyEvent::from(KeyCode::Char('F'))) {
             Action::Fetch(jobs) => jobs,
             other => panic!("no fetch: {other:?}"),
@@ -598,7 +706,7 @@ mod tests {
         assert!(line_with(&screen, "│gamma").contains("↓4"));
         assert!(screen[33].starts_with(" fetching 2/4 "), "{}", screen[33]);
         assert!(line_with(&screen, "┌ log").starts_with("┌ log "));
-        assert!(line_with(&screen, "bad object").contains("ERROR: beta/origin: bad object"));
+        assert!(line_with(&screen, "bad object").contains("ERROR: beta/origin: fetch failed: bad object"));
         // the pane of the cursor's project says why its remote was not asked
         assert!(screen[1].contains("┌ epsilon ─"));
         press(&mut app, KeyCode::Home);
@@ -631,6 +739,59 @@ mod tests {
         press(&mut app, KeyCode::Char('?'));
         let screen = render(&mut app, 130, 40);
         assert!(line_with(&screen, "keys").contains("┌ keys "));
+        assert!(line_with(&screen, "sync the project").contains(" y  "));
+        // longer than the screen: the rest is a page down
+        assert!(!screen.iter().any(|line| line.contains("never merged")));
+        press(&mut app, KeyCode::PageDown);
+        let screen = render(&mut app, 130, 40);
         assert!(line_with(&screen, "never merged").contains("a mirror: pushed to, never merged from"));
+    }
+
+    /// The fake's reports with what a sync would find to do: gamma behind, alpha ahead, beta diverged.
+    fn proposed<'a>(app: &mut App<'a>, key: char) {
+        let jobs = match app.key(KeyEvent::from(KeyCode::Char(key))) {
+            Action::Fetch(jobs) => jobs,
+            other => panic!("no fetch first: {other:?}"),
+        };
+        app.begin_sweep(&jobs);
+        app.sweep_event(Event::Finished);
+    }
+
+    #[test]
+    fn a_plan_is_shown_before_anything_is_done() {
+        let config = fake::config();
+        let state = State::default();
+        let mut app = App::new(&config, fake::survey(&config), &state);
+        proposed(&mut app, 'Y');
+        let screen = render(&mut app, 130, 34);
+        assert!(line_with(&screen, "sync 3 projects").contains("┌ sync 3 projects "), "{screen:#?}");
+        assert!(line_with(&screen, "fast-forward").contains("master: fast-forward 4 from origin"));
+        assert!(line_with(&screen, "push 1").contains("main: push 1 to origin"));
+        assert!(line_with(&screen, "to do").contains("2 to do"));
+        assert!(line_with(&screen, "Enter go").contains("p with or without the pushes"));
+        assert!(!screen.iter().any(|line| line.contains("backup")), "a mirror is not pushed to unasked");
+
+        // everywhere: the mirror too
+        press(&mut app, KeyCode::Esc);
+        proposed(&mut app, 'P');
+        let screen = render(&mut app, 130, 34);
+        assert!(line_with(&screen, "push 3 projects").contains("┌ push 3 projects "), "{screen:#?}");
+        assert!(line_with(&screen, "to backup").contains("main: push 3 to backup"));
+    }
+
+    #[test]
+    fn a_diverged_branch_is_asked_about() {
+        let config = fake::config();
+        let state = State::default();
+        let mut app = App::new(&config, fake::diverged(&config), &state);
+        proposed(&mut app, 'y');
+        let screen = render(&mut app, 130, 30);
+        assert!(line_with(&screen, "diverged").contains("┌ diverged "), "{screen:#?}");
+        assert!(line_with(&screen, "rebase:").contains("▸ rebase: its commits onto the remote's"));
+        assert!(line_with(&screen, "merge:").contains("  merge: the remote's side into it"));
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Enter);
+        let screen = render(&mut app, 130, 30);
+        assert!(line_with(&screen, "merge origin").contains("main: merge origin/main"), "{screen:#?}");
     }
 }

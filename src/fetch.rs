@@ -2,9 +2,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 /*!
-One remote of one repository fetched, by git, within a time limit and
-without a question: what ssh would ask has been asked before
-([crate::ssh::unlock]), and a fetch that still needs to ask fails.
+One remote of one repository fetched, or pushed to, by git, within a
+time limit and without a question: what ssh would ask has been asked
+before ([crate::ssh::unlock]), and git that still needs to ask fails.
+
+A push is never forced: one the remote will not take as it is fails.
 */
 
 use std::{
@@ -16,12 +18,16 @@ use std::{
 };
 
 use crate::{
-    git::git,
+    git::{command as git_in, git},
     proc::{End, Finished, detached, run},
     ssh::{AGENT_ENV, Agent},
 };
 
 const GIT: &str = "git";
+const HEADS: &str = "refs/heads/";
+/// In what git writes of a push: a ref the remote would not take.
+static REJECTED: &str = "[rejected]";
+static REMOTE_REJECTED: &str = "[remote rejected]";
 /// The ssh git runs: this, or what the repository's `core.sshCommand` says, or plain ssh.
 const SSH_COMMAND_ENV: &str = "GIT_SSH_COMMAND";
 const SSH_COMMAND_KEY: &str = "core.sshCommand";
@@ -39,10 +45,10 @@ static UNREACHED: [&str; 7] = [
     "Connection closed by",
 ];
 
-/// How a fetch ended.
+/// How a fetch, or a push, ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Fetched {
-    /// The remote's side is as of now; what git said it brought, if anything.
+    /// The remote's side is as of now; the branches git said it brought or took, if any.
     Done(String),
     /// The host takes none of the keys usable without a question.
     Denied,
@@ -55,7 +61,14 @@ pub enum Fetched {
     Stopped,
 }
 
-/// The limits of a fetch and what it runs with.
+/// A branch to push, and what it is called on the remote.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refspec {
+    pub branch: String,
+    pub theirs: String,
+}
+
+/// The limits of a fetch or a push, and what it runs with.
 #[derive(Debug, Clone, Copy)]
 pub struct Limits<'a> {
     pub connect_timeout: Duration,
@@ -75,23 +88,40 @@ fn ssh_command(dir: &Path, connect_timeout: Duration) -> String {
     format!("{own} -o BatchMode=yes -o ConnectTimeout={}", connect_timeout.as_secs().max(1))
 }
 
-/// Fetch `remote` into the repository at `dir`.
-pub fn fetch(dir: &Path, remote: &str, limits: Limits) -> Fetched {
-    let mut command = Command::new(GIT);
-    command
-        .arg("-C")
-        .arg(dir)
-        .args(["fetch", "--no-progress", remote])
-        .env("LC_ALL", "C")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env(SSH_COMMAND_ENV, ssh_command(dir, limits.connect_timeout));
+/// git in `dir`, to talk to a remote within `limits`.
+fn remote_git(dir: &Path, limits: Limits) -> Command {
+    let mut command: Command = git_in(dir);
+    command.env(SSH_COMMAND_ENV, ssh_command(dir, limits.connect_timeout));
     if let Some(agent) = limits.agent {
         command.env(AGENT_ENV, agent.socket());
     }
+    command
+}
+
+fn ended(mut command: Command, limits: Limits) -> Fetched {
     match run(detached(&mut command), limits.timeout, limits.stop) {
         Ok(done) => classify(&done),
         Err(e) => Fetched::Failed(format!("cannot run {GIT}: {e}")),
     }
+}
+
+/// Fetch `remote` into the repository at `dir`.
+pub fn fetch(dir: &Path, remote: &str, limits: Limits) -> Fetched {
+    let mut command: Command = remote_git(dir, limits);
+    command.args(["fetch", "--no-progress", remote]);
+    ended(command, limits)
+}
+
+/**
+Push `refs` of the repository at `dir` to `remote`, as far as the remote
+takes them without force: one it has commits for that the branch lacks
+fails, and the others with it or not as git has it.
+*/
+pub fn push(dir: &Path, remote: &str, refs: &[Refspec], limits: Limits) -> Fetched {
+    let mut command: Command = remote_git(dir, limits);
+    command.args(["push", remote]);
+    command.args(refs.iter().map(|spec| format!("{HEADS}{}:{HEADS}{}", spec.branch, spec.theirs)));
+    ended(command, limits)
 }
 
 fn classify(done: &Finished) -> Fetched {
@@ -100,6 +130,11 @@ fn classify(done: &Finished) -> Fetched {
         End::TimedOut => Fetched::TimedOut,
         End::Stopped => Fetched::Stopped,
         End::Exited(_) if done.stderr.contains(DENIED) => Fetched::Denied,
+        End::Exited(_) if done.stderr.contains(REJECTED) => Fetched::Failed("rejected: the remote has commits this lacks".to_string()),
+        End::Exited(_) if done.stderr.contains(REMOTE_REJECTED) => {
+            let line: &str = done.stderr.lines().find(|line| line.contains(REMOTE_REJECTED)).unwrap_or("").trim();
+            Fetched::Failed(line.trim_start_matches("! ").to_string())
+        }
         End::Exited(_) => {
             let why: &str = done.stderr.lines().map(str::trim).find(|line| UNREACHED.iter().any(|word| line.contains(word))).unwrap_or("");
             match why.is_empty() {
@@ -131,12 +166,12 @@ fn brought(stderr: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testrepo::TestRepo;
+    use crate::testrepo::{Rig, TestRepo};
     use tempfile::tempdir;
 
     const LIMITS: Limits = Limits { connect_timeout: Duration::from_secs(5), timeout: Duration::from_secs(60), agent: None, stop: None };
 
-    fn ended(code: i32, stderr: &str) -> Finished {
+    fn exited(code: i32, stderr: &str) -> Finished {
         Finished { end: End::Exited(Some(code)), stdout: String::new(), stderr: stderr.to_string() }
     }
 
@@ -157,6 +192,30 @@ mod tests {
     }
 
     #[test]
+    fn a_push_is_taken_or_fails_and_is_never_forced() {
+        let rig = Rig::new();
+        let main = [Refspec { branch: "main".to_string(), theirs: "main".to_string() }];
+        assert_eq!(push(rig.here.path(), "origin", &main, LIMITS), Fetched::Done(String::new()), "nothing the remote lacks");
+        rig.here.work();
+        rig.here.git(&["branch", "-q", "topic"]);
+        let both = [main[0].clone(), Refspec { branch: "topic".to_string(), theirs: "wip".to_string() }];
+        assert_eq!(push(rig.here.path(), "origin", &both, LIMITS), Fetched::Done("main, topic".to_string()));
+        assert_eq!(rig.origin.rev("main"), rig.here.rev("main"));
+        assert_eq!(rig.origin.rev("wip"), rig.here.rev("topic"), "under the name it has there");
+
+        // the other machine pushed meanwhile, and nothing here knows
+        rig.there.git(&["pull", "-q", "origin", "main"]);
+        rig.pushed_there(1);
+        rig.here.work();
+        let theirs: String = rig.origin.rev("main");
+        assert_eq!(
+            push(rig.here.path(), "origin", &main, LIMITS),
+            Fetched::Failed("rejected: the remote has commits this lacks".to_string())
+        );
+        assert_eq!(rig.origin.rev("main"), theirs);
+    }
+
+    #[test]
     fn a_remote_that_is_not_there_fails_in_gits_words() {
         let tmp = tempdir().unwrap();
         let repo = TestRepo::init(&tmp.path().join("foo"));
@@ -169,17 +228,17 @@ mod tests {
     #[test]
     fn what_git_said_of_a_fetch_that_failed() {
         let denied = "git@example.com: Permission denied (publickey).\nfatal: Could not read from remote repository.\n";
-        assert_eq!(classify(&ended(128, denied)), Fetched::Denied);
+        assert_eq!(classify(&exited(128, denied)), Fetched::Denied);
         let dns = "ssh: Could not resolve hostname example.com: Temporary failure in name resolution\nfatal: Could not read from remote repository.\n";
         assert_eq!(
-            classify(&ended(128, dns)),
+            classify(&exited(128, dns)),
             Fetched::Unreachable("ssh: Could not resolve hostname example.com: Temporary failure in name resolution".to_string())
         );
         let https = "fatal: unable to access 'https://example.com/a.git/': Could not resolve host: example.com\n";
-        assert!(matches!(classify(&ended(128, https)), Fetched::Unreachable(_)));
-        assert_eq!(classify(&ended(128, "warning: odd\nfatal: bad object\n")), Fetched::Failed("bad object".to_string()));
+        assert!(matches!(classify(&exited(128, https)), Fetched::Unreachable(_)));
+        assert_eq!(classify(&exited(128, "warning: odd\nfatal: bad object\n")), Fetched::Failed("bad object".to_string()));
         let brought_lines = "From example.com:alice/foo\n   1a2b3c4..5d6e7f8  main       -> origin/main\n * [new branch]      topic      -> origin/topic\n";
-        assert_eq!(classify(&ended(0, brought_lines)), Fetched::Done("main, topic".to_string()));
+        assert_eq!(classify(&exited(0, brought_lines)), Fetched::Done("main, topic".to_string()));
     }
 
     #[test]

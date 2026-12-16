@@ -2,15 +2,19 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 /*!
-Many remotes fetched at once, a host at a time asked first whether it is
+Many remotes asked at once, a host at a time asked first whether it is
 there and whether it lets the user in.
 
 The remotes are sorted by how they are reached ([Route]): each route is
-opened once, and only then are its remotes fetched, a few at a time. A
-host that cannot be reached, or will not take a key without a passphrase
-nobody is there to give, costs one try and not one per remote; its
-remotes are passed over, which is no failure of theirs. What happens is
-told as it happens ([Event]), to whoever shows it.
+opened once, and only then are its remotes fetched or pushed to, a few at
+a time. A host that cannot be reached, or will not take a key without a
+passphrase nobody is there to give, costs one try and not one per remote;
+its remotes are passed over, which is no failure of theirs. What happens
+is told as it happens ([Event]), to whoever shows it.
+
+A [sync](Sweeper::sync) is the same with a part before it that needs no
+remote: each project's branches are brought up to what was last fetched,
+and what they are then ahead by is what is pushed.
 */
 
 use std::{
@@ -21,31 +25,52 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread,
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 use strum::Display;
 
 use crate::{
     config::{Config, Project, Role},
-    fetch::{Fetched, Limits, fetch},
+    fetch::{Fetched, Limits, Refspec, fetch, push},
     giturl::{RemoteUrl, Transport},
     net::{Endpoint, reach},
+    par::par_map,
     report::Report,
     ssh::{Agent, Ask, Auth, Target, check, unlock},
     state::State,
+    sync::{Act, Left, Plan, Step, Want, integrate, plan},
 };
 
 /// How long the user gets to answer what ssh asks.
 const ASK_PATIENCE: Duration = Duration::from_secs(180);
+/// How long a host found there and open is taken to stay so, unasked.
+const OPEN_FOR: Duration = Duration::from_secs(60);
 
 /* ===== types =============================================================== */
 
-/// A remote to fetch.
+/// What is asked of a remote.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Op {
+    Fetch,
+    /// Push these branches.
+    Push(Vec<Refspec>),
+}
+
+/// Which of the two a job is, for whoever counts them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Display)]
+#[strum(serialize_all = "lowercase")]
+pub enum Kind {
+    Fetch,
+    Push,
+}
+
+/// A remote to fetch, or to push to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Job<'a> {
     pub project: &'a Project,
     pub remote: String,
     pub url: String,
+    pub op: Op,
 }
 
 /// How a remote is reached: what must be open before it is asked anything.
@@ -89,7 +114,7 @@ pub enum Skip {
 pub enum JobState {
     Queued,
     Running,
-    /// Fetched, and what that brought.
+    /// Done, and the branches that brought or took.
     Done(String),
     Failed(String),
     Skipped(Skip),
@@ -100,8 +125,12 @@ pub enum JobState {
 pub enum Event<'a> {
     /// The host called `host` in the remotes' URLs is now in `state`.
     Host { host: String, state: HostState },
-    Job { project: &'a str, remote: String, state: JobState },
-    /// A project read again after a fetch of one of its remotes.
+    Job { project: &'a str, remote: String, kind: Kind, state: JobState },
+    /// A step of a sync that needs no remote was done, or was not: `what`, and why not.
+    Did { project: &'a str, what: String, failed: Option<String> },
+    /// Something a sync leaves as it is.
+    Left(Left<'a>),
+    /// A project read again after something of it changed.
     Read(Box<Report<'a>>),
     /// Something to tell the user that is none of the above.
     Note(String),
@@ -111,23 +140,41 @@ pub enum Event<'a> {
 
 /// What sweeps run with, kept from one to the next: an agent started here keeps its keys.
 #[derive(Debug)]
-pub struct Sweeper<'a> {
-    config: &'a Config,
-    state: &'a State,
+pub struct Sweeper<'s> {
+    state: &'s State,
     /// How the user is asked what ssh needs; none: nothing is asked.
-    ask: Option<Ask<'a>>,
+    ask: Option<Ask<'s>>,
     /// Where an agent of this run's own may put its socket.
-    run_dir: Option<&'a Path>,
-    stop: &'a AtomicBool,
+    run_dir: Option<&'s Path>,
+    stop: &'s AtomicBool,
     /// The user's agent, looked for once.
     found: OnceLock<Option<Agent>>,
     /// The agent of this run's own, started when a key is to be kept and the user has none.
     started: OnceLock<Result<Agent, String>>,
     /// One question at a time.
     asking: Mutex<()>,
+    /// The routes found open, and when.
+    open: Mutex<HashMap<Route, Instant>>,
+}
+
+/// What one sweep works with.
+struct Run<'a, 'e> {
+    config: &'a Config,
+    emit: &'e (dyn Fn(Event<'a>) + Sync),
+    /// One at a time in a repository: two would be at each other's locks.
+    repos: HashMap<&'a str, Mutex<()>>,
 }
 
 /* ===== planning ============================================================ */
+
+impl Op {
+    pub fn kind(&self) -> Kind {
+        match self {
+            Self::Fetch => Kind::Fetch,
+            Self::Push(_) => Kind::Push,
+        }
+    }
+}
 
 impl Route {
     pub fn of(url: &str) -> Self {
@@ -153,7 +200,7 @@ impl Route {
 The jobs that fetch the remotes of the projects of `reports`: every remote
 that is not ignored, or of those only the one called `remote`.
 */
-pub fn plan<'a, 'r>(reports: impl IntoIterator<Item = &'r Report<'a>>, remote: Option<&str>) -> Vec<Job<'a>>
+pub fn fetches<'a, 'r>(reports: impl IntoIterator<Item = &'r Report<'a>>, remote: Option<&str>) -> Vec<Job<'a>>
 where
     'a: 'r,
 {
@@ -161,8 +208,36 @@ where
     for report in reports {
         for found in report.item.checkout.remotes() {
             if found.role != Role::Ignore && remote.is_none_or(|name| name == found.name) {
-                jobs.push(Job { project: report.project(), remote: found.name.clone(), url: found.url.clone() });
+                jobs.push(Job { project: report.project(), remote: found.name.clone(), url: found.url.clone(), op: Op::Fetch });
             }
+        }
+    }
+    jobs
+}
+
+/// The fetches that tell a sync as `want` has it what it needs to know: of the remotes it is about.
+pub fn fetches_for<'a, 'r>(reports: impl IntoIterator<Item = &'r Report<'a>>, want: &Want) -> Vec<Job<'a>>
+where
+    'a: 'r,
+{
+    let mut jobs: Vec<Job> = Vec::new();
+    for report in reports {
+        for found in report.item.checkout.remotes().iter().filter(|found| want.takes(&found.name, found.role)) {
+            jobs.push(Job { project: report.project(), remote: found.name.clone(), url: found.url.clone(), op: Op::Fetch });
+        }
+    }
+    jobs
+}
+
+/// The jobs that do the pushes among `steps`, the branches for one remote of a project in one job.
+fn pushes<'a>(report: &Report<'a>, steps: &[Step<'a>]) -> Vec<Job<'a>> {
+    let mut jobs: Vec<Job> = Vec::new();
+    for step in steps.iter().filter(|step| step.act == Act::Push) {
+        let spec = Refspec { branch: step.branch.clone(), theirs: step.theirs.clone() };
+        if let Some(Job { op: Op::Push(specs), .. }) = jobs.iter_mut().find(|job| job.remote == step.remote) {
+            specs.push(spec);
+        } else if let Some(found) = report.item.checkout.remotes().iter().find(|found| found.name == step.remote) {
+            jobs.push(Job { project: step.project, remote: step.remote.clone(), url: found.url.clone(), op: Op::Push(vec![spec]) });
         }
     }
     jobs
@@ -170,9 +245,18 @@ where
 
 /* ===== the sweep =========================================================== */
 
-impl<'a> Sweeper<'a> {
-    pub fn new(config: &'a Config, state: &'a State, ask: Option<Ask<'a>>, run_dir: Option<&'a Path>, stop: &'a AtomicBool) -> Self {
-        Self { config, state, ask, run_dir, stop, found: OnceLock::new(), started: OnceLock::new(), asking: Mutex::new(()) }
+impl<'s> Sweeper<'s> {
+    pub fn new(state: &'s State, ask: Option<Ask<'s>>, run_dir: Option<&'s Path>, stop: &'s AtomicBool) -> Self {
+        Self {
+            state,
+            ask,
+            run_dir,
+            stop,
+            found: OnceLock::new(),
+            started: OnceLock::new(),
+            asking: Mutex::new(()),
+            open: Mutex::new(HashMap::new()),
+        }
     }
 
     /// The agent the programs are to use, if it is not simply the one the environment names.
@@ -200,35 +284,84 @@ impl<'a> Sweeper<'a> {
     Run `jobs` to their ends, telling `emit` what happens. Returns when
     all are done, passed over or, the run called off, left.
     */
-    pub fn run(&self, jobs: Vec<Job<'a>>, emit: &(dyn Fn(Event<'a>) + Sync)) {
-        let mut routes: BTreeMap<Route, Vec<Job>> = BTreeMap::new();
-        let mut repos: HashMap<&str, Mutex<()>> = HashMap::new();
-        for job in jobs {
-            emit(Event::Job { project: &job.project.name, remote: job.remote.clone(), state: JobState::Queued });
-            repos.entry(&job.project.name).or_default();
-            routes.entry(Route::of(&job.url)).or_default().push(job);
-        }
-        thread::scope(|scope| {
-            for (route, jobs) in routes {
-                let repos = &repos;
-                scope.spawn(move || self.route(&route, jobs, repos, emit));
-            }
-        });
-        if let Err(e) = self.state.save() {
-            emit(Event::Note(format!("the times of these fetches will not be remembered: {e:#}")));
-        }
+    pub fn run<'a>(&self, config: &'a Config, jobs: Vec<Job<'a>>, emit: &(dyn Fn(Event<'a>) + Sync)) {
+        self.routes(config, jobs, emit);
         emit(Event::Finished);
     }
 
+    /**
+    Bring the `projects` and their remotes level, as far as `want` goes
+    and as they stand by what was last fetched: a sync that is to know
+    what the remotes have now comes after a [run](Self::run) of their
+    [fetches]. What needs no remote is done first, each project by itself;
+    then what each is ahead by is pushed.
+    */
+    pub fn sync<'a>(&self, config: &'a Config, projects: &[&'a Project], want: &Want, emit: &(dyn Fn(Event<'a>) + Sync)) {
+        let jobs: Vec<Job> = par_map(projects, |project| self.settle(config, project, want, emit)).into_iter().flatten().collect();
+        self.routes(config, jobs, emit);
+        emit(Event::Finished);
+    }
+
+    /// The part of a project's sync that needs no remote; the pushes that are to follow it.
+    fn settle<'a>(&self, config: &'a Config, project: &'a Project, want: &Want, emit: &(dyn Fn(Event<'a>) + Sync)) -> Vec<Job<'a>> {
+        let mut report: Report = Report::of(config, project);
+        let first: Plan = plan(&report, want);
+        let mut moved: bool = false;
+        for step in first.steps.iter().filter(|step| step.act != Act::Push) {
+            if self.stopped() {
+                break;
+            }
+            let failed: Option<String> = integrate(step).err();
+            moved |= failed.is_none();
+            let what: String = if failed.is_none() { step.done() } else { step.to_string() };
+            emit(Event::Did { project: &project.name, what, failed });
+        }
+        if moved {
+            report = Report::of(config, project);
+        }
+        // as it stands now: nothing is pushed on the strength of a step that may not have gone through
+        let left: Vec<Left> = plan(&report, &Want { resolve: None, ..want.clone() }).left;
+        let jobs: Vec<Job> = match self.stopped() {
+            true => Vec::new(),
+            false => pushes(&report, &plan(&report, &Want { pull: false, resolve: None, ..want.clone() }).steps),
+        };
+        if moved {
+            emit(Event::Read(Box::new(report)));
+        }
+        left.into_iter().for_each(|left| emit(Event::Left(left)));
+        jobs
+    }
+
+    /// The jobs sorted by how their remotes are reached, and each route's done by itself.
+    fn routes<'a>(&self, config: &'a Config, jobs: Vec<Job<'a>>, emit: &(dyn Fn(Event<'a>) + Sync)) {
+        let mut run = Run { config, emit, repos: HashMap::new() };
+        let mut routes: BTreeMap<Route, Vec<Job>> = BTreeMap::new();
+        let fetching: bool = jobs.iter().any(|job| job.op == Op::Fetch);
+        for job in jobs {
+            run.tell(&job, JobState::Queued);
+            run.repos.entry(&job.project.name).or_default();
+            routes.entry(Route::of(&job.url)).or_default().push(job);
+        }
+        let run = &run;
+        thread::scope(|scope| {
+            for (route, jobs) in routes {
+                scope.spawn(move || self.route(run, &route, jobs));
+            }
+        });
+        if fetching && let Err(e) = self.state.save() {
+            emit(Event::Note(format!("the times of these fetches will not be remembered: {e:#}")));
+        }
+    }
+
     /// The jobs of one route: opened once, then a few at a time.
-    fn route(&self, route: &Route, jobs: Vec<Job<'a>>, repos: &HashMap<&str, Mutex<()>>, emit: &(dyn Fn(Event<'a>) + Sync)) {
-        if let Err(skip) = self.open(route, emit) {
+    fn route<'a>(&self, run: &Run<'a, '_>, route: &Route, jobs: Vec<Job<'a>>) {
+        if let Err(skip) = self.open(run, route) {
             for job in jobs {
-                emit(Event::Job { project: &job.project.name, remote: job.remote, state: JobState::Skipped(skip) });
+                run.tell(&job, JobState::Skipped(skip));
             }
             return;
         }
-        let workers: usize = self.config.settings.jobs_per_host.min(jobs.len());
+        let workers: usize = run.config.settings.jobs_per_host.min(jobs.len());
         let queue = Mutex::new(jobs.into_iter());
         thread::scope(|scope| {
             for _ in 0..workers {
@@ -236,17 +369,28 @@ impl<'a> Sweeper<'a> {
                     loop {
                         let next: Option<Job> = queue.lock().unwrap_or_else(PoisonError::into_inner).next();
                         let Some(job) = next else { break };
-                        self.one(job, repos, emit);
+                        self.one(run, job);
                     }
                 });
             }
         });
     }
 
-    /// Whether what is on `route` can be fetched: its host there, and letting the user in.
-    fn open(&self, route: &Route, emit: &(dyn Fn(Event<'a>) + Sync)) -> Result<(), Skip> {
+    /// Whether `route` was found open a moment ago.
+    fn is_open(&self, route: &Route) -> bool {
+        let open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+        open.get(route).is_some_and(|when| when.elapsed() < OPEN_FOR)
+    }
+
+    /// Whether what is on `route` can be asked: its host there, and letting the user in.
+    fn open(&self, run: &Run, route: &Route) -> Result<(), Skip> {
         let Some(host) = route.host() else { return Ok(()) };
-        let tell = |state: HostState| emit(Event::Host { host: host.to_string(), state });
+        let tell = |state: HostState| (run.emit)(Event::Host { host: host.to_string(), state });
+        let up = || {
+            self.open.lock().unwrap_or_else(PoisonError::into_inner).insert(route.clone(), Instant::now());
+            tell(HostState::Up);
+            Ok(())
+        };
         let offline = |why: String| {
             tell(HostState::Offline(why));
             Err(Skip::Offline)
@@ -255,7 +399,11 @@ impl<'a> Sweeper<'a> {
             tell(HostState::Locked(why.to_string()));
             Err(Skip::Locked)
         };
-        let connect: Duration = self.config.settings.connect_timeout;
+        let settings = &run.config.settings;
+        let connect: Duration = settings.connect_timeout;
+        if self.is_open(route) {
+            return up();
+        }
 
         tell(HostState::Probing);
         let endpoint: Endpoint = match route {
@@ -266,10 +414,7 @@ impl<'a> Sweeper<'a> {
         if let Err(why) = reach(&endpoint, connect) {
             return offline(why.to_string());
         }
-        let Route::Ssh(target) = route else {
-            tell(HostState::Up);
-            return Ok(());
-        };
+        let Route::Ssh(target) = route else { return up() };
 
         let stop: Option<&AtomicBool> = Some(self.stop);
         let first: Auth = check(target, connect, self.agent(), stop);
@@ -278,7 +423,7 @@ impl<'a> Sweeper<'a> {
                 tell(HostState::Asking);
                 let _turn = self.asking.lock().unwrap_or_else(PoisonError::into_inner);
                 match self.keeper() {
-                    Ok(agent) => unlock(target, ask, agent, self.config.settings.key_lifetime, connect, ASK_PATIENCE, stop),
+                    Ok(agent) => unlock(target, ask, agent, settings.key_lifetime, connect, ASK_PATIENCE, stop),
                     Err(why) => return locked(&why),
                 }
             }
@@ -287,44 +432,51 @@ impl<'a> Sweeper<'a> {
             _ => first,
         };
         match auth {
-            Auth::Ok => {
-                tell(HostState::Up);
-                Ok(())
-            }
+            Auth::Ok => up(),
             Auth::Denied => locked("the host takes none of the keys"),
             Auth::HostKey => locked("the host's key is not trusted"),
             Auth::Failed(why) => offline(why),
         }
     }
 
-    /// One remote fetched, and its project read again.
-    fn one(&self, job: Job<'a>, repos: &HashMap<&str, Mutex<()>>, emit: &(dyn Fn(Event<'a>) + Sync)) {
+    /// One remote fetched or pushed to, and its project read again.
+    fn one<'a>(&self, run: &Run<'a, '_>, job: Job<'a>) {
         let project: &'a Project = job.project;
-        let tell = |state: JobState| emit(Event::Job { project: &project.name, remote: job.remote.clone(), state });
-        // two fetches into one repository would be at each other's locks
-        let _repo = repos.get(project.name.as_str()).map(|repo| repo.lock().unwrap_or_else(PoisonError::into_inner));
+        let _repo = run.repos.get(project.name.as_str()).map(|repo| repo.lock().unwrap_or_else(PoisonError::into_inner));
         if self.stopped() {
-            return tell(JobState::Skipped(Skip::Stopped));
+            return run.tell(&job, JobState::Skipped(Skip::Stopped));
         }
-        tell(JobState::Running);
-        let settings = &self.config.settings;
-        let limits = Limits {
-            connect_timeout: settings.connect_timeout,
-            timeout: settings.fetch_timeout,
-            agent: self.agent(),
-            stop: Some(self.stop),
+        run.tell(&job, JobState::Running);
+        let settings = &run.config.settings;
+        let timeout: Duration = match job.op {
+            Op::Fetch => settings.fetch_timeout,
+            Op::Push(_) => settings.push_timeout,
         };
-        match fetch(&project.path, &job.remote, limits) {
-            Fetched::Done(brought) => {
-                self.state.record_fetch(&project.name, &job.remote, SystemTime::now());
-                tell(JobState::Done(brought));
-                emit(Event::Read(Box::new(Report::of(self.config, project))));
+        let limits = Limits { connect_timeout: settings.connect_timeout, timeout, agent: self.agent(), stop: Some(self.stop) };
+        let ended: Fetched = match &job.op {
+            Op::Fetch => fetch(&project.path, &job.remote, limits),
+            Op::Push(specs) => push(&project.path, &job.remote, specs, limits),
+        };
+        match ended {
+            Fetched::Done(branches) => {
+                if job.op == Op::Fetch {
+                    self.state.record_fetch(&project.name, &job.remote, SystemTime::now());
+                }
+                run.tell(&job, JobState::Done(branches));
+                (run.emit)(Event::Read(Box::new(Report::of(run.config, project))));
             }
-            Fetched::Denied => tell(JobState::Failed("permission denied".to_string())),
-            Fetched::Unreachable(why) | Fetched::Failed(why) => tell(JobState::Failed(why)),
-            Fetched::TimedOut => tell(JobState::Failed(format!("no end after {} s", settings.fetch_timeout.as_secs()))),
-            Fetched::Stopped => tell(JobState::Skipped(Skip::Stopped)),
+            Fetched::Denied => run.tell(&job, JobState::Failed("permission denied".to_string())),
+            Fetched::Unreachable(why) | Fetched::Failed(why) => run.tell(&job, JobState::Failed(why)),
+            Fetched::TimedOut => run.tell(&job, JobState::Failed(format!("no end after {} s", timeout.as_secs()))),
+            Fetched::Stopped => run.tell(&job, JobState::Skipped(Skip::Stopped)),
         }
+    }
+}
+
+impl<'a> Run<'a, '_> {
+    /// Say where `job` is.
+    fn tell(&self, job: &Job<'a>, state: JobState) {
+        (self.emit)(Event::Job { project: &job.project.name, remote: job.remote.clone(), kind: job.op.kind(), state });
     }
 }
 
@@ -333,7 +485,12 @@ impl<'a> Sweeper<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{report::Survey, status::Standing, testrepo::TestRepo};
+    use crate::{
+        report::Survey,
+        status::Standing,
+        sync::Resolve,
+        testrepo::{Rig, TestRepo},
+    };
     use miniappkit::config::Layer;
     use std::path::PathBuf;
     use tempfile::{TempDir, tempdir};
@@ -351,10 +508,12 @@ mod tests {
         let stop = AtomicBool::new(false);
         let told: Mutex<Vec<String>> = Mutex::new(Vec::new());
         let survey = Survey::take(config, true);
-        Sweeper::new(config, state, None, None, &stop).run(plan(&survey.reports, None), &|event| {
+        Sweeper::new(state, None, None, &stop).run(config, fetches(&survey.reports, None), &|event| {
             let line: String = match event {
                 Event::Host { host, state } => format!("host {host}: {state:?}"),
-                Event::Job { project, remote, state } => format!("{project}/{remote}: {state:?}"),
+                Event::Job { project, remote, state, .. } => format!("{project}/{remote}: {state:?}"),
+                Event::Did { project, what, failed } => format!("{project}: {what}: {failed:?}"),
+                Event::Left(left) => format!("{}: left: {left}", left.project.name),
                 Event::Read(report) => format!("read {}", report.project().name),
                 Event::Note(note) => format!("note {note}"),
                 Event::Finished => "finished".to_string(),
@@ -462,8 +621,99 @@ mod tests {
         let config = config_of(format!("[project.foo]\npath = \"{}\"\nremote.old = \"ignore\"\n", repo.path().display()));
         let survey = Survey::take(&config, true);
         let names = |jobs: Vec<Job>| -> Vec<String> { jobs.into_iter().map(|job| job.remote).collect() };
-        assert_eq!(names(plan(&survey.reports, None)), ["backup", "origin"]);
-        assert_eq!(names(plan(&survey.reports, Some("origin"))), ["origin"]);
-        assert!(plan(&survey.reports, Some("old")).is_empty());
+        assert_eq!(names(fetches(&survey.reports, None)), ["backup", "origin"]);
+        assert_eq!(names(fetches(&survey.reports, Some("origin"))), ["origin"]);
+        assert!(fetches(&survey.reports, Some("old")).is_empty());
+    }
+
+    /// What a run told, in words, the readings left out.
+    fn told_by(run: impl FnOnce(&(dyn Fn(Event) + Sync))) -> Vec<String> {
+        let told: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        run(&|event| {
+            let line: String = match event {
+                Event::Job { remote, kind, state: JobState::Done(branches), .. } => format!("{kind} {remote}: {branches}"),
+                Event::Job { remote, kind, state: JobState::Failed(why), .. } => format!("{kind} {remote} FAILED: {why}"),
+                Event::Did { what, failed: None, .. } => what,
+                Event::Did { what, failed: Some(why), .. } => format!("{what} FAILED: {why}"),
+                Event::Left(left) => format!("left: {left}"),
+                Event::Finished => "finished".to_string(),
+                _ => return,
+            };
+            told.lock().unwrap().push(line);
+        });
+        told.into_inner().unwrap()
+    }
+
+    fn synced(rig: &Rig, want: &Want) -> Vec<String> {
+        let (state, stop) = (State::default(), AtomicBool::new(false));
+        let sweeper = Sweeper::new(&state, None, None, &stop);
+        let projects: Vec<&Project> = rig.config.projects.iter().collect();
+        told_by(|emit| sweeper.sync(&rig.config, &projects, want, emit))
+    }
+
+    #[test]
+    fn a_sync_brings_what_is_there_here_and_what_is_here_everywhere() {
+        let rig = Rig::new();
+        rig.pushed_there(2);
+        rig.here.git(&["checkout", "-q", "-b", "topic"]);
+        rig.here.work();
+        rig.here.git(&["push", "-q", "-u", "origin", "topic"]);
+        rig.here.work();
+        rig.here.git(&["checkout", "-q", "main"]);
+        rig.fetch();
+
+        // to the remotes it is synced with: the mirror is not touched
+        let told = synced(&rig, &Want::SYNC);
+        assert_eq!(told, ["main: fast-forwarded 2 from origin", "push origin: topic", "finished"]);
+        assert_eq!(rig.here.rev("main"), rig.there.rev("main"));
+        assert_eq!(rig.origin.rev("topic"), rig.here.rev("topic"));
+        assert_ne!(rig.backup.rev("main"), rig.here.rev("main"));
+
+        // and to the mirror when asked: both branches in one push
+        assert_eq!(synced(&rig, &Want::LEAVE), ["push backup: main, topic", "finished"]);
+        assert_eq!(rig.backup.rev("main"), rig.here.rev("main"));
+        assert_eq!(rig.backup.rev("topic"), rig.here.rev("topic"));
+        assert_eq!(synced(&rig, &Want::LEAVE), ["finished"], "level: nothing to do");
+        assert!(!rig.report().needs_attention());
+    }
+
+    #[test]
+    fn what_a_sync_does_not_do_is_said_and_nothing_is_pushed_on_a_step_that_failed() {
+        let rig = Rig::new();
+        rig.there.change("README", "theirs\n");
+        rig.there.git(&["push", "-q", "origin", "main"]);
+        rig.here.change("README", "mine\n");
+        rig.fetch();
+        let diverged = "left: main on origin: diverged: a rebase or a merge is yours to choose";
+        assert_eq!(synced(&rig, &Want::SYNC), [diverged, "finished"]);
+
+        let (mine, theirs): (String, String) = (rig.here.rev("main"), rig.origin.rev("main"));
+        let told = synced(&rig, &Want { resolve: Some(Resolve::Rebase), ..Want::SYNC });
+        assert!(told[0].starts_with("main: rebase onto origin/main FAILED: ") && told[0].ends_with("(taken back)"), "{told:?}");
+        assert_eq!(told[1..], [diverged, "finished"]);
+        assert_eq!((rig.here.rev("main"), rig.origin.rev("main")), (mine, theirs));
+    }
+
+    #[test]
+    fn a_rebase_that_goes_through_is_pushed() {
+        let rig = Rig::new();
+        rig.pushed_there(1);
+        rig.here.change("notes", "mine\n");
+        rig.fetch();
+        let told = synced(&rig, &Want { resolve: Some(Resolve::Rebase), mirrors: true, ..Want::SYNC });
+        assert_eq!(told, ["main: rebased onto origin/main", "push backup: main", "push origin: main", "finished"]);
+        assert_eq!(rig.origin.rev("main"), rig.here.rev("main"));
+        assert_eq!(rig.here.rev("main~1"), rig.there.rev("main"));
+    }
+
+    #[test]
+    fn a_sync_called_off_pushes_nothing() {
+        let rig = Rig::new();
+        rig.here.work();
+        let (state, stop) = (State::default(), AtomicBool::new(true));
+        let sweeper = Sweeper::new(&state, None, None, &stop);
+        let projects: Vec<&Project> = rig.config.projects.iter().collect();
+        assert_eq!(told_by(|emit| sweeper.sync(&rig.config, &projects, &Want::SYNC, emit)), ["finished"]);
+        assert_ne!(rig.origin.rev("main"), rig.here.rev("main"));
     }
 }

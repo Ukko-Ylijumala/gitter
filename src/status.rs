@@ -76,6 +76,15 @@ pub struct Against {
     /// What is done with the remote for this branch.
     pub role: Role,
     pub standing: Standing,
+    /// What the branch is called on the remote.
+    pub theirs: String,
+}
+
+impl Against {
+    /// The ref here that holds the remote's side of the branch, as last fetched.
+    pub fn tracking(&self) -> String {
+        format!("{REMOTES}{}/{}", self.remote, self.theirs)
+    }
 }
 
 /// A branch that is kept in sync.
@@ -124,7 +133,8 @@ struct RefLine<'a> {
 }
 
 impl Standing {
-    fn of(ahead: u32, behind: u32) -> Self {
+    /// By how many commits each side has that the other lacks.
+    pub fn of(ahead: u32, behind: u32) -> Self {
         match (ahead, behind) {
             (0, 0) => Self::InSync,
             (ahead, 0) => Self::Ahead(ahead),
@@ -224,11 +234,12 @@ pub fn status(project: &Project, remotes: &[RemoteInfo]) -> Result<Status> {
                 continue;
             }
             // what the branch is called there: as its upstream says, or as it is here
-            let theirs: String = match upstream == Some(remote) {
-                true => line.upstream.to_string(),
-                false => format!("{REMOTES}{remote}/{name}"),
+            let prefix: String = format!("{REMOTES}{remote}/");
+            let theirs: &str = match upstream == Some(remote) {
+                true => line.upstream.strip_prefix(prefix.as_str()).unwrap_or(name),
+                false => name,
             };
-            let standing: Standing = match tracking.get(theirs.as_str()) {
+            let standing: Standing = match tracking.get(format!("{prefix}{theirs}").as_str()) {
                 None => Standing::Absent,
                 Some(sha) if *sha == line.sha => Standing::InSync,
                 Some(sha) => {
@@ -236,7 +247,7 @@ pub fn status(project: &Project, remotes: &[RemoteInfo]) -> Result<Status> {
                     Standing::of(ahead, behind)
                 }
             };
-            against.push(Against { remote: remote.to_string(), role, standing });
+            against.push(Against { remote: remote.to_string(), role, standing, theirs: theirs.to_string() });
         }
         branches.push(Branch {
             name: name.to_string(),
@@ -345,7 +356,7 @@ mod tests {
         let status = status_of(&repo, "");
         let head = status.head().unwrap();
         assert_eq!((head.name.as_str(), head.upstream.as_deref()), ("main", Some("origin")));
-        assert_eq!(head.against, [Against { remote: "origin".into(), role: Role::Sync, standing: Standing::InSync }]);
+        assert_eq!(head.against, [Against { remote: "origin".into(), role: Role::Sync, standing: Standing::InSync, theirs: "main".into() }]);
         assert!(head.committed > 0);
         assert!(status.local.is_clean() && !status.needs_attention());
     }

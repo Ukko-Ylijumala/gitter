@@ -27,6 +27,7 @@ pub mod ssh;
 pub mod state;
 pub mod status;
 pub mod sweep;
+pub mod sync;
 pub mod tui;
 
 #[cfg(test)]

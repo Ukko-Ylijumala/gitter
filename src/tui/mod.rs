@@ -4,8 +4,9 @@
 /*!
 The TUI: every project a row, every host a column, and where each stands
 as of the last fetch of each remote. It reads the repositories on disk,
-again every now and then and when asked, and fetches when asked: nothing
-else of a remote is touched.
+again every now and then and when asked; it fetches when asked, and
+brings a project and its remotes level when asked and the plan it shows
+first is agreed to.
 */
 
 pub mod app;
@@ -34,7 +35,7 @@ use self::{
 use crate::{
     askpass::AskServer,
     config::Config,
-    paths::{RunDir, state_file},
+    paths::RunDir,
     report::Survey,
     ssh::Ask,
     state::State,
@@ -53,21 +54,31 @@ static PANIC_PREFIX: &str = "gitter";
 enum Msg<'a> {
     /// The repositories, looked at again.
     Survey(Survey<'a>),
-    /// Something that happened in the fetch under way.
+    /// Something that happened in the fetch or the sync under way.
     Sweep(Event<'a>),
 }
 
 /**
-Runs the TUI over the projects of `config` until it is quit. With
-`no_prompt` ssh's questions are never put to the user: a host that needs
-a passphrase is locked.
+The configuration with what was toggled in the TUI laid over it, kept for
+as long as the program runs: what was read while it was current points
+into it. One is made at the start and one more whenever a key toggles
+something, which is as often as a hand presses that key.
 */
-pub fn run(config: &Config, no_prompt: bool) -> Result<()> {
+fn laid(base: &Config, state: &State) -> &'static Config {
+    let mut config: Config = base.clone();
+    state.overlay(&mut config);
+    Box::leak(Box::new(config))
+}
+
+/**
+Runs the TUI over the projects of the configuration `base`, with what
+`state` has toggled laid over it, until it is quit. With `no_prompt`
+ssh's questions are never put to the user: a host that needs a
+passphrase is locked.
+*/
+pub fn run(base: &Config, state: &State, state_error: Option<String>, no_prompt: bool) -> Result<()> {
+    let config: &Config = laid(base, state);
     let survey = Survey::take(config, true);
-    let (state, state_error): (State, Option<String>) = match State::open(state_file()) {
-        Ok(state) => (state, None),
-        Err(e) => (State::default(), Some(format!("{e:#}"))),
-    };
     let waker = Waker::new();
     let quit = Arc::new(AtomicBool::new(false));
     // before the guard: a signal from here on cannot strand the terminal
@@ -99,7 +110,7 @@ pub fn run(config: &Config, no_prompt: bool) -> Result<()> {
         _ => None,
     };
     let halt = AtomicBool::new(false);
-    let sweeper = Sweeper::new(config, &state, server.as_ref().map(Ask::Server), run_dir.as_ref().map(RunDir::path), &halt);
+    let sweeper = Sweeper::new(state, server.as_ref().map(Ask::Server), run_dir.as_ref().map(RunDir::path), &halt);
 
     let mut guard = TerminalGuard::builder()
         .keyboard_enhancement(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
@@ -108,15 +119,26 @@ pub fn run(config: &Config, no_prompt: bool) -> Result<()> {
         .context("cannot take the terminal")?;
     let input = Input::spawn(&waker).context("cannot read the terminal")?;
 
-    let mut app = App::new(config, survey, &state);
+    let mut app = App::new(config, survey, state);
+    app.base = base;
     if let Some(error) = state_error {
-        app.log.warn(format!("nothing is remembered of this run's fetches: {error}"));
+        app.log.warn(format!("nothing is remembered of this run: {error}"));
     }
     let mut errors = DrawErrors::new().give_up_after(GIVE_UP_AFTER);
     let (send, msgs): (Sender<Msg>, Receiver<Msg>) = mpsc::channel();
     let mut read: Instant = Instant::now();
+    // the configuration changed under what was read: read again as soon as nothing else is
+    let mut outdated: bool = false;
 
     thread::scope(|scope| {
+        // what a sweep tells goes to the loop; nobody to tell when the loop has ended
+        let tell = || {
+            let (send, waker) = (send.clone(), waker.clone());
+            move |event| {
+                _ = send.send(Msg::Sweep(event));
+                waker.wake();
+            }
+        };
         let mut turn = || -> Result<bool> {
             let now = SystemTime::now();
             let drawn = guard.term.draw(|frame| draw(frame, &mut app, now)).map(|_| ());
@@ -135,14 +157,17 @@ pub fn run(config: &Config, no_prompt: bool) -> Result<()> {
                         Action::Stop => halt.store(true, Ordering::Release),
                         Action::Fetch(jobs) => {
                             app.begin_sweep(&jobs);
-                            let (send, waker, sweeper) = (send.clone(), waker.clone(), &sweeper);
-                            scope.spawn(move || {
-                                sweeper.run(jobs, &|event| {
-                                    // nobody to tell when the loop has ended
-                                    _ = send.send(Msg::Sweep(event));
-                                    waker.wake();
-                                });
-                            });
+                            let (tell, sweeper, config) = (tell(), &sweeper, app.config);
+                            scope.spawn(move || sweeper.run(config, jobs, &tell));
+                        }
+                        Action::Sync(errand) => {
+                            app.begin_sync(&errand);
+                            let (tell, sweeper, config) = (tell(), &sweeper, app.config);
+                            scope.spawn(move || sweeper.sync(config, &errand.projects, &errand.want, &tell));
+                        }
+                        Action::Reconfigure => {
+                            app.config = laid(base, state);
+                            outdated = true;
                         }
                         Action::None => {}
                     }
@@ -167,10 +192,11 @@ pub fn run(config: &Config, no_prompt: bool) -> Result<()> {
             if let Ok(asked) = questions.try_recv() {
                 app.ask(asked);
             }
-            // while a fetch is under way its own readings are the news
-            if (reread || read.elapsed() >= REREAD) && !app.reading && !app.sweeping {
+            // while a fetch or a sync is under way its own readings are the news
+            if (reread || outdated || read.elapsed() >= REREAD) && !app.reading && !app.sweeping {
                 app.reading = true;
-                let (send, waker) = (send.clone(), waker.clone());
+                outdated = false;
+                let (send, waker, config) = (send.clone(), waker.clone(), app.config);
                 scope.spawn(move || {
                     _ = send.send(Msg::Survey(Survey::take(config, true)));
                     waker.wake();

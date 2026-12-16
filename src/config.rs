@@ -34,7 +34,7 @@ use crate::paths::{default_config_file, expand_home};
 /* ===== what a file says ==================================================== */
 
 /// What to do with a remote of a project.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Display)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Display)]
 #[serde(rename_all = "lowercase")]
 #[strum(serialize_all = "lowercase")]
 pub enum Role {
@@ -77,6 +77,9 @@ pub struct Settings {
     /// How long one fetch may take.
     #[serde(deserialize_with = "duration")]
     pub fetch_timeout: Duration,
+    /// How long one push may take, the hooks it runs included.
+    #[serde(deserialize_with = "duration")]
+    pub push_timeout: Duration,
 }
 
 /// A `[host.<label>]` table: a column, and the hosts whose remotes are in it.
@@ -188,6 +191,7 @@ impl Default for Settings {
             key_lifetime: Duration::from_secs(3600),
             connect_timeout: Duration::from_secs(5),
             fetch_timeout: Duration::from_secs(120),
+            push_timeout: Duration::from_secs(300),
         }
     }
 }

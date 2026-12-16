@@ -4,9 +4,9 @@
 use anyhow::{Context, Result, anyhow, bail};
 use clap::Parser;
 use gitter::{
-    args::{Cli, Cmd},
+    args::{Cli, Cmd, Which},
     askpass::{ASKPASS_ENV, carry},
-    config::{Config, NewProject, Project, Role, append_project, render_project},
+    config::{Config, NewProject, OnDiverged, Project, Role, append_project, render_project},
     git,
     inventory::{Checkout, Place},
     paths::{RunDir, abbreviate_home, state_file},
@@ -14,8 +14,9 @@ use gitter::{
     scan::{ScanOpts, scan},
     ssh::Ask,
     state::State,
-    status::Branch,
-    sweep::{Event, HostState, Job, JobState, Sweeper, plan},
+    status::{Branch, Standing},
+    sweep::{Event, HostState, Job, JobState, Kind, Sweeper, fetches, fetches_for},
+    sync::{Plan, Resolve, Want, plan},
     tui,
 };
 use miniutils::simple_tabulate;
@@ -28,17 +29,30 @@ use std::{
     time::SystemTime,
 };
 
-/// The exit status of `status --check` when something needs attention.
+/// The exit status of `status --check` when something needs attention, and of a sync that left something.
 const EXIT_ATTENTION: u8 = 2;
 /// The exit status when nothing failed, but not all was done: a host was offline or locked.
 const EXIT_PARTIAL: u8 = 3;
 
-/// How a `fetch` went, in numbers.
+/// How a run went, in numbers.
 #[derive(Debug, Default)]
 struct Tally {
     fetched: usize,
+    /// Steps done that needed no remote.
+    moved: usize,
+    pushed: usize,
     failed: usize,
+    /// Things left as they are, each for its reason.
+    left: usize,
+    /// Remotes passed over: their hosts offline or locked.
     skipped: usize,
+}
+
+/// What a command that talks to remotes runs with.
+struct Session {
+    ask: Option<Ask<'static>>,
+    run_dir: Option<RunDir>,
+    stop: AtomicBool,
 }
 
 fn main() -> ExitCode {
@@ -57,21 +71,41 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> Result<ExitCode> {
-    let config: Config = Config::load(cli.config.as_deref())?;
+    let base: Config = Config::load(cli.config.as_deref())?;
+    let (state, state_error): (State, Option<String>) = match State::open(state_file()) {
+        Ok(state) => (state, None),
+        Err(e) => (State::default(), Some(format!("{e:#}"))),
+    };
+    // what was toggled in the TUI counts wherever the configuration does
+    let mut config: Config = base.clone();
+    state.overlay(&mut config);
+    let (config, state) = (&config, &state);
+    if cli.cmd.is_some() && let Some(error) = &state_error {
+        eprintln!("warning: {error}");
+    }
+    let no_prompt: bool = cli.no_prompt;
     match cli.cmd {
         // a pipe or a file gets the table: there is no terminal to draw on
-        None if !stdout().is_terminal() => print_status(&config, false, false, false),
-        None if no_projects(&config) => Ok(ExitCode::SUCCESS),
-        None => tui::run(&config, cli.no_prompt).map(|()| ExitCode::SUCCESS),
-        Some(Cmd::Status { all, branches, check }) => print_status(&config, all, branches, check),
-        Some(Cmd::Fetch { projects, all }) => fetch(&config, &projects, all, cli.no_prompt),
-        Some(Cmd::List { all }) => list(&config, all).map(|()| ExitCode::SUCCESS),
+        None if !stdout().is_terminal() => print_status(config, false, false, false),
+        None if no_projects(config) => Ok(ExitCode::SUCCESS),
+        None => tui::run(&base, state, state_error, no_prompt).map(|()| ExitCode::SUCCESS),
+        Some(Cmd::Status { all, branches, check }) => print_status(config, all, branches, check),
+        Some(Cmd::Fetch { projects, all }) => fetch(config, state, &projects, all, no_prompt),
+        Some(Cmd::Sync { which, mirrors, rebase, merge }) => {
+            let resolve: Option<Resolve> = match (rebase, merge, config.settings.on_diverged) {
+                (true, _, _) | (false, false, OnDiverged::Rebase) => Some(Resolve::Rebase),
+                (_, true, _) | (false, false, OnDiverged::Merge) => Some(Resolve::Merge),
+                (false, false, OnDiverged::Ask) => None,
+            };
+            sync(config, state, &which, Want { mirrors, resolve, ..Want::SYNC }, false, no_prompt)
+        }
+        Some(Cmd::Arrive { which }) => sync(config, state, &which, Want::ARRIVE, false, no_prompt),
+        Some(Cmd::Leave { which }) => sync(config, state, &which, Want::LEAVE, true, no_prompt),
+        Some(Cmd::List { all }) => list(config, all).map(|()| ExitCode::SUCCESS),
         Some(Cmd::Scan { roots, owner, author, depth }) => {
-            print_scan(&config, &roots, &ScanOpts { depth, owners: owner, authors: author }).map(|()| ExitCode::SUCCESS)
+            print_scan(config, &roots, &ScanOpts { depth, owners: owner, authors: author }).map(|()| ExitCode::SUCCESS)
         }
-        Some(Cmd::Add { path, name, group, hidden }) => {
-            add(&config, path.as_deref(), name, group, hidden).map(|()| ExitCode::SUCCESS)
-        }
+        Some(Cmd::Add { path, name, group, hidden }) => add(config, path.as_deref(), name, group, hidden).map(|()| ExitCode::SUCCESS),
     }
 }
 
@@ -206,75 +240,204 @@ fn branch_row(report: &Report, branch: &Branch, places: &[Place], now: SystemTim
     row
 }
 
-/* ===== fetch =============================================================== */
+/* ===== fetch and sync ====================================================== */
+
+impl Tally {
+    /// The numbers in words, those that are nothing left out.
+    fn summary(&self) -> String {
+        let counted = [
+            (self.fetched, "fetched"),
+            (self.moved, "updated here"),
+            (self.pushed, "pushed"),
+            (self.failed, "failed"),
+            (self.left, "left as they are"),
+            (self.skipped, "passed over (their hosts offline or locked)"),
+        ];
+        let parts: Vec<String> = counted.iter().filter(|(n, _)| *n > 0).map(|(n, word)| format!("{n} {word}")).collect();
+        if parts.is_empty() { "nothing to do".to_string() } else { parts.join(", ") }
+    }
+
+    /// The exit status they come to: a failure before something left, that before a host not reached.
+    fn exit(&self) -> ExitCode {
+        match (self.failed, self.left, self.skipped) {
+            (0, 0, 0) => ExitCode::SUCCESS,
+            (0, 0, _) => ExitCode::from(EXIT_PARTIAL),
+            (0, _, _) => ExitCode::from(EXIT_ATTENTION),
+            _ => ExitCode::FAILURE,
+        }
+    }
+}
+
+impl Session {
+    /// ssh asks on the terminal, if there is one and it may.
+    fn new(no_prompt: bool) -> Self {
+        let ask: Option<Ask> = (!no_prompt && stdin().is_terminal()).then_some(Ask::Terminal);
+        Self { ask, run_dir: ask.and_then(|_| RunDir::create().ok()), stop: AtomicBool::new(false) }
+    }
+
+    fn sweeper<'s>(&'s self, state: &'s State) -> Sweeper<'s> {
+        Sweeper::new(state, self.ask, self.run_dir.as_ref().map(RunDir::path), &self.stop)
+    }
+}
+
+/// The projects a command is of: those named, else all that are not skipped, nor hidden unless `all`.
+fn chosen<'a>(config: &'a Config, names: &[String], all: bool) -> Result<Vec<Report<'a>>> {
+    if let Some(unknown) = names.iter().find(|name| config.project(name).is_none()) {
+        bail!("no project {unknown:?} in {}", config.file.display());
+    }
+    let wanted = |report: &Report| match names.is_empty() {
+        true => !report.project().skip && (all || !report.project().hidden),
+        false => names.contains(&report.project().name),
+    };
+    Ok(Survey::take(config, true).reports.into_iter().filter(wanted).collect())
+}
+
+/// Say what happened in a line, and count it.
+fn told(config: &Config, tally: &Mutex<Tally>, event: Event) {
+    let mut tally = tally.lock().unwrap_or_else(PoisonError::into_inner);
+    match event {
+        Event::Host { host, state: HostState::Offline(why) } => println!("{host}: offline ({why}){}", host_note(config, &host)),
+        Event::Host { host, state: HostState::Locked(why) } => println!("{host}: locked ({why})"),
+        Event::Host { host, state: HostState::Asking } => println!("{host}: asking for what ssh needs"),
+        Event::Job { project, remote, kind: Kind::Fetch, state: JobState::Done(brought) } => {
+            tally.fetched += 1;
+            match brought.is_empty() {
+                true => println!("{project}/{remote}: nothing new"),
+                false => println!("{project}/{remote}: {brought}"),
+            }
+        }
+        Event::Job { project, remote, kind: Kind::Push, state: JobState::Done(took) } => {
+            tally.pushed += 1;
+            match took.is_empty() {
+                true => println!("{project}/{remote}: had it all"),
+                false => println!("{project}/{remote}: pushed {took}"),
+            }
+        }
+        Event::Job { project, remote, kind, state: JobState::Failed(why) } => {
+            tally.failed += 1;
+            println!("{project}/{remote}: {kind} FAILED: {why}");
+        }
+        Event::Job { state: JobState::Skipped(_), .. } => tally.skipped += 1,
+        Event::Did { project, what, failed: None } => {
+            tally.moved += 1;
+            println!("{project}: {what}");
+        }
+        Event::Did { project, what, failed: Some(why) } => {
+            tally.failed += 1;
+            println!("{project}: {what}: FAILED: {why}");
+        }
+        Event::Left(left) => {
+            tally.left += 1;
+            println!("{}: left: {left}", left.project.name);
+        }
+        Event::Note(note) => eprintln!("warning: {note}"),
+        Event::Host { .. } | Event::Job { .. } | Event::Read(_) | Event::Finished => {}
+    }
+}
 
 /**
 `gitter fetch`: every remote of the projects fetched, a line each as it
 ends. A host that is not there, or that nobody may be asked a passphrase
 for, is said once, and its remotes passed over.
 */
-fn fetch(config: &Config, names: &[String], all: bool, no_prompt: bool) -> Result<ExitCode> {
+fn fetch(config: &Config, state: &State, names: &[String], all: bool, no_prompt: bool) -> Result<ExitCode> {
     if no_projects(config) {
         return Ok(ExitCode::SUCCESS);
     }
-    if let Some(unknown) = names.iter().find(|name| config.project(name).is_none()) {
-        bail!("no project {unknown:?} in {}", config.file.display());
-    }
-    let survey = Survey::take(config, true);
-    let wanted = |report: &&Report| match names.is_empty() {
-        true => !report.project().skip && (all || !report.project().hidden),
-        false => names.contains(&report.project().name),
-    };
-    let jobs: Vec<Job> = plan(survey.reports.iter().filter(wanted), None);
+    let reports: Vec<Report> = chosen(config, names, all)?;
+    let jobs: Vec<Job> = fetches(&reports, None);
     if jobs.is_empty() {
         println!("nothing to fetch");
         return Ok(ExitCode::SUCCESS);
     }
-
-    // ssh asks on the terminal, if there is one and it may
-    let ask: Option<Ask> = (!no_prompt && stdin().is_terminal()).then_some(Ask::Terminal);
-    let run_dir: Option<RunDir> = ask.and_then(|_| RunDir::create().ok());
-    let state: State = State::open(state_file()).unwrap_or_else(|e| {
-        eprintln!("warning: {e:#}");
-        State::default()
-    });
-    let stop = AtomicBool::new(false);
+    let session = Session::new(no_prompt);
     let tally: Mutex<Tally> = Mutex::new(Tally::default());
-    let sweeper = Sweeper::new(config, &state, ask, run_dir.as_ref().map(RunDir::path), &stop);
-    sweeper.run(jobs, &|event| {
-        let mut tally = tally.lock().unwrap_or_else(PoisonError::into_inner);
-        match event {
-            Event::Host { host, state: HostState::Offline(why) } => println!("{host}: offline ({why}){}", host_note(config, &host)),
-            Event::Host { host, state: HostState::Locked(why) } => println!("{host}: locked ({why})"),
-            Event::Host { host, state: HostState::Asking } => println!("{host}: asking for what ssh needs"),
-            Event::Job { project, remote, state: JobState::Done(brought) } => {
-                tally.fetched += 1;
-                match brought.is_empty() {
-                    true => println!("{project}/{remote}: nothing new"),
-                    false => println!("{project}/{remote}: {brought}"),
-                }
-            }
-            Event::Job { project, remote, state: JobState::Failed(why) } => {
-                tally.failed += 1;
-                println!("{project}/{remote}: FAILED: {why}");
-            }
-            Event::Job { state: JobState::Skipped(_), .. } => tally.skipped += 1,
-            Event::Note(note) => eprintln!("warning: {note}"),
-            Event::Host { .. } | Event::Job { .. } | Event::Read(_) | Event::Finished => {}
-        }
-    });
+    session.sweeper(state).run(config, jobs, &|event| told(config, &tally, event));
 
-    let Tally { fetched, failed, skipped } = tally.into_inner().unwrap_or_else(PoisonError::into_inner);
-    print!("\n{fetched} fetched, {failed} failed");
-    match skipped {
-        0 => println!(),
-        _ => println!(", {skipped} passed over (their hosts offline or locked)"),
+    let tally: Tally = tally.into_inner().unwrap_or_else(PoisonError::into_inner);
+    println!("\n{}", tally.summary());
+    Ok(tally.exit())
+}
+
+/**
+`gitter sync`, `arrive` and `leave`: the remotes `want` is about are
+fetched, then the projects brought level with them as far as it goes, a
+line for each thing done and each thing left. When `leaving`, what is
+still only on this machine afterwards is listed, and counts as left.
+*/
+fn sync(config: &Config, state: &State, which: &Which, want: Want, leaving: bool, no_prompt: bool) -> Result<ExitCode> {
+    if no_projects(config) {
+        return Ok(ExitCode::SUCCESS);
     }
-    Ok(match (failed, skipped) {
-        (0, 0) => ExitCode::SUCCESS,
-        (0, _) => ExitCode::from(EXIT_PARTIAL),
-        _ => ExitCode::FAILURE,
-    })
+    let reports: Vec<Report> = chosen(config, &which.projects, which.all)?;
+    // one asked for by name is pushed though it is held
+    let want = Want { held: !which.projects.is_empty(), ..want };
+    let session = Session::new(no_prompt);
+    let sweeper: Sweeper = session.sweeper(state);
+    let tally: Mutex<Tally> = Mutex::new(Tally::default());
+
+    let jobs: Vec<Job> = fetches_for(&reports, &want);
+    if !jobs.is_empty() {
+        sweeper.run(config, jobs, &|event| told(config, &tally, event));
+    }
+    let projects: Vec<&Project> = reports.iter().filter(|report| report.status.is_some()).map(Report::project).collect();
+    if which.dry_run {
+        return Ok(would(config, &projects, &want));
+    }
+    sweeper.sync(config, &projects, &want, &|event| told(config, &tally, event));
+
+    let mut tally: Tally = tally.into_inner().unwrap_or_else(PoisonError::into_inner);
+    println!("\n{}", tally.summary());
+    if leaving {
+        tally.left = tally.left.max(only_here(config, &projects));
+    }
+    Ok(tally.exit())
+}
+
+/// What a sync would do, as the projects stand, and nothing done.
+fn would(config: &Config, projects: &[&Project], want: &Want) -> ExitCode {
+    let (mut steps, mut left): (usize, usize) = (0, 0);
+    for project in projects {
+        let plan: Plan = plan(&Report::of(config, project), want);
+        for step in &plan.steps {
+            println!("{}: would: {step}", project.name);
+        }
+        for item in &plan.left {
+            println!("{}: left: {item}", project.name);
+        }
+        steps += plan.steps.len();
+        left += plan.left.len();
+    }
+    println!("\n{steps} to do, {left} left as they are; nothing was done");
+    if left > 0 { ExitCode::from(EXIT_ATTENTION) } else { ExitCode::SUCCESS }
+}
+
+/// List what the projects have that no remote they are synced with has; how many have any.
+fn only_here(config: &Config, projects: &[&Project]) -> usize {
+    let mut lines: Vec<String> = Vec::new();
+    for project in projects {
+        let report = Report::of(config, project);
+        let Some(status) = report.standing().filter(|status| status.needs_attention()) else { continue };
+        let mut parts: Vec<String> = Vec::new();
+        for (n, word) in [(status.local.dirty, "changed"), (status.local.stashes, "stashed")] {
+            if n > 0 {
+                parts.push(format!("{n} {word}"));
+            }
+        }
+        if let Some(busy) = status.local.busy {
+            parts.push(format!("in a {busy}"));
+        }
+        for branch in &status.branches {
+            let behind = branch.against.iter().filter(|against| against.role == Role::Sync && against.standing != Standing::InSync);
+            parts.extend(behind.map(|against| format!("{} {} on {}", branch.name, against.standing, against.remote)));
+        }
+        lines.push(format!("  {}: {}", project.name, parts.join(", ")));
+    }
+    match lines.is_empty() {
+        true => println!("nothing is only on this machine"),
+        false => println!("still only on this machine:\n{}", lines.join("\n")),
+    }
+    lines.len()
 }
 
 /// The word the configuration has for when `host` cannot be reached, as it is said after the reason.

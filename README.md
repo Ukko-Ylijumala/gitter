@@ -5,9 +5,9 @@ who works on more than one machine and uses the remotes to carry the work
 between them.
 
 **Status: early.** The configuration, the inventory of projects, their
-status, the TUI that shows it, fetching, and the `status` / `fetch` /
-`list` / `scan` / `add` commands are there. Syncing (merging and pushing)
-is not yet: nothing here changes a branch or a remote.
+status, the TUI that shows it, fetching and syncing, and the `status` /
+`fetch` / `sync` / `arrive` / `leave` / `list` / `scan` / `add` commands
+are there. Cloning a project that is not on this machine yet is not.
 
 ## Configuration
 
@@ -23,10 +23,11 @@ include = ["~/dotfiles/gitter-projects.toml"]
 [settings]
 stale_after = "6h"      # a fetch older than this is shown as stale
 jobs_per_host = 4
-on_diverged = "ask"     # ask | rebase | merge
+on_diverged = "ask"     # ask | rebase | merge: a diverged branch synced by itself
 key_lifetime = "1h"     # a key unlocked here stays in the agent this long; "0" for no limit
 connect_timeout = "5s"  # a host that does not answer in this time is offline
 fetch_timeout = "2m"    # one fetch may take this long
+push_timeout = "5m"     # and one push this long, its hooks included
 
 # The columns, in this order: a label, and the hosts whose remotes it holds.
 [host.forge]
@@ -46,7 +47,7 @@ group = "tools"                 # the heading it is listed under
 url = "git@example.com:alice/bar.git"   # where to clone it from if it is not here
 remote.backup = "mirror"        # sync | mirror | ignore, by remote name
 branches = ["main"]             # default: every branch that follows a remote
-hold = true                     # left out when everything is pushed
+hold = true                     # not pushed when everything is, only when asked by name
 hidden = true                   # kept in sync, but off the list
 skip = true                     # not wanted on this machine
 ```
@@ -95,7 +96,13 @@ read again every half a minute, and on `r`.
 | `r` | read the repositories again |
 | `f` | fetch the project's remotes; on a host's column only its remote there |
 | `F` | fetch every remote of every project listed |
-| `X` | call the fetch under way off |
+| `y` | sync the project: fetch, fast-forward, push; on a host's column with its remote there only |
+| `Y` | sync every project listed |
+| `p` | push the project everywhere, its mirrors too; on a host's column to its remote there |
+| `P` | push every project listed everywhere |
+| `H` | hold the project, or let it go |
+| `m` | on a host's column: the remote there `sync`, `mirror` or `ignore`, round |
+| `X` | call what is under way off |
 | `L` | the log; `PgUp` `PgDn` move it while it is open |
 | `?`, `F1` | help |
 | `q`, `Ctrl-C` | quit |
@@ -146,11 +153,55 @@ When each remote was last fetched is kept in
 `~/.local/state/gitter/state.toml` (under `XDG_STATE_HOME` if set). git
 itself remembers one such time for a whole repository.
 
+## Syncing
+
+A sync fetches the remotes it is about, then brings each branch kept in
+sync level with them, as far as that takes no decision:
+
+- **Behind** is fast-forwarded, and only that. A branch that is not
+  checked out is moved without a checkout; one whose fast-forward would
+  write over changes in the work tree fails and stays where it is.
+- **Ahead** is pushed. Nothing is ever forced: a push the remote will
+  not take fails.
+- **Diverged** is left as it is, and said. Syncing one project by itself
+  in the TUI asks: rebase, merge, or leave it; `on_diverged` answers
+  that beforehand, as `--rebase` and `--merge` do for `gitter sync`. It
+  is done to the branch checked out only, and a rebase or a merge that
+  ends in conflicts is taken back: the branch and the work tree are as
+  they were.
+- A **mirror** is pushed to and never merged from, and only when asked:
+  `p` and `P` in the TUI, `--mirrors`, `gitter leave`. One that has
+  commits the branch lacks is left alone.
+- A project that is **held** is fast-forwarded like any other, and not
+  pushed unless it is asked for by itself.
+- A work tree with a rebase, a merge or the like under way is not
+  touched.
+
+The TUI shows what a sync would do before any of it is done, project by
+project, with what it would leave and why; `p` there takes the pushes
+out, or puts them back. `gitter sync -n` prints the same.
+
+Two of them have names, for the two ends of a day on a machine:
+
+- `gitter arrive` fetches and fast-forwards, and pushes nothing: what
+  the other machine pushed, brought here.
+- `gitter leave` pushes everything everywhere, the mirrors too, then
+  lists what is still only on this machine: changes not committed,
+  stashes, branches a remote lacks commits of.
+
+`H` and `m` in the TUI hold a project and give a remote another role
+without writing to the configuration file: what they toggle is kept in
+the state file and laid over the configuration wherever it is read. `m`
+back to the role the configuration gives takes the entry out again.
+
 ## Commands
 
 ```
 gitter status [--all] [--branches] [--check]
 gitter fetch [PROJECT...] [--all] [--no-prompt]
+gitter sync [PROJECT...] [--all] [-n] [--mirrors] [--rebase | --merge]
+gitter arrive [PROJECT...] [--all] [-n]
+gitter leave [PROJECT...] [--all] [-n]
 gitter list [--all]
 gitter scan DIR... [--owner NAME]... [--author TEXT]... [--depth N]
 gitter add [DIR] [--name NAME] [--group GROUP] [--hidden]
@@ -187,6 +238,18 @@ hidden or skipped, without names), a line each as it ends; see
 [Fetching](#fetching). It exits with 0 when all were fetched, 1 when a
 fetch failed, and 3 when none failed but some were passed over because
 their host was offline or locked.
+
+`sync`, `arrive` and `leave` are of the same projects, a line for each
+thing done and each thing left; see [Syncing](#syncing). `-n` fetches,
+says what would be done, and does none of it. A project named is pushed
+though it is held. They exit with:
+
+| status | |
+| --- | --- |
+| 0 | everything asked for was done |
+| 1 | a fetch, a step or a push failed |
+| 2 | nothing failed, but something was left as it is: a diverged branch, a held project; for `leave`, anything that is still only on this machine |
+| 3 | nothing failed or was left, but a host was offline or locked and its remotes passed over |
 
 `scan` prints `[project.*]` tables for the repositories under the
 directories that the configuration does not have yet, so its output can
