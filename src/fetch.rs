@@ -7,10 +7,11 @@ time limit and without a question: what ssh would ask has been asked
 before ([crate::ssh::unlock]), and git that still needs to ask fails.
 
 A push is never forced: one the remote will not take as it is fails.
+A clone that does not end well leaves nothing where it was to be.
 */
 
 use std::{
-    env,
+    env, fs,
     path::Path,
     process::Command,
     sync::atomic::AtomicBool,
@@ -25,6 +26,8 @@ use crate::{
 
 const GIT: &str = "git";
 const HEADS: &str = "refs/heads/";
+/// What a clone that was begun has at its place.
+const GIT_DIR: &str = ".git";
 /// In what git writes of a push: a ref the remote would not take.
 static REJECTED: &str = "[rejected]";
 static REMOTE_REJECTED: &str = "[remote rejected]";
@@ -102,6 +105,36 @@ fn ended(mut command: Command, limits: Limits) -> Fetched {
     match run(detached(&mut command), limits.timeout, limits.stop) {
         Ok(done) => classify(&done),
         Err(e) => Fetched::Failed(format!("cannot run {GIT}: {e}")),
+    }
+}
+
+/**
+Clone the repository at `url` into `dest`, where nothing is yet, its
+remote there called `remote`. The directories above `dest` are made. One
+killed for running out of time or being called off leaves what it had
+begun behind, and that is taken away: `dest` is a repository whole, or it
+is not there.
+*/
+pub fn clone(url: &str, remote: &str, dest: &Path, limits: Limits) -> Fetched {
+    if dest.exists() {
+        return Fetched::Failed(format!("there is something at {} already", dest.display()));
+    }
+    let Some(above) = dest.parent() else {
+        return Fetched::Failed(format!("{} is no place for a repository", dest.display()));
+    };
+    if let Err(e) = fs::create_dir_all(above) {
+        return Fetched::Failed(format!("cannot create {}: {e}", above.display()));
+    }
+    let mut command: Command = remote_git(above, limits);
+    command.args(["clone", "--no-progress", "--origin", remote, "--", url]).arg(dest);
+    let ended: Fetched = ended(command, limits);
+    if matches!(ended, Fetched::TimedOut | Fetched::Stopped) && dest.join(GIT_DIR).exists() {
+        _ = fs::remove_dir_all(dest);
+    }
+    match ended {
+        // what git says of a clone that went well is not of branches brought
+        Fetched::Done(_) => Fetched::Done(String::new()),
+        other => other,
     }
 }
 
@@ -189,6 +222,27 @@ mod tests {
         assert_eq!(fetch(there.path(), "origin", LIMITS), Fetched::Done("main".to_string()));
         assert_eq!(fetch(there.path(), "origin", LIMITS), Fetched::Done(String::new()), "nothing new");
         assert_eq!(git(there.path(), &["rev-parse", "origin/main"]).unwrap(), git(here.path(), &["rev-parse", "main"]).unwrap());
+    }
+
+    #[test]
+    fn a_clone_is_whole_or_not_there() {
+        let rig = Rig::new();
+        let url: String = rig.origin.path().display().to_string();
+        let dest = rig.here.path().with_file_name("deep").join("down").join("foo");
+        assert_eq!(clone(&url, "forge", &dest, LIMITS), Fetched::Done(String::new()));
+        assert_eq!(git(&dest, &["rev-parse", "main"]).unwrap(), rig.here.rev("main"));
+        assert_eq!(git(&dest, &["config", "--get", "branch.main.remote"]).unwrap(), "forge", "the branch follows it");
+
+        let Fetched::Failed(why) = clone(&url, "origin", &dest, LIMITS) else { panic!("over what is there") };
+        assert!(why.contains("already"), "{why}");
+        let gone = dest.with_file_name("gone");
+        let nowhere: String = rig.origin.path().with_file_name("nowhere.git").display().to_string();
+        assert!(matches!(clone(&nowhere, "origin", &gone, LIMITS), Fetched::Failed(_)));
+        assert!(!gone.exists());
+        // called off before it began: nothing is left of it
+        let stop = AtomicBool::new(true);
+        assert_eq!(clone(&url, "origin", &gone, Limits { stop: Some(&stop), ..LIMITS }), Fetched::Stopped);
+        assert!(!gone.exists());
     }
 
     #[test]

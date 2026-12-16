@@ -31,6 +31,9 @@ use timesince::DurationFormat;
 
 use crate::paths::{default_config_file, expand_home};
 
+/// What the remote of a project that is given one URL is called: what git calls it.
+pub const ORIGIN: &str = "origin";
+
 /* ===== what a file says ==================================================== */
 
 /// What to do with a remote of a project.
@@ -58,6 +61,18 @@ pub enum OnDiverged {
     Merge,
 }
 
+/**
+Where a project is cloned from, as a file has it: one URL, which is its
+`origin`'s, or a URL for each remote by its name, the first the one
+cloned from.
+*/
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Urls {
+    One(String),
+    Named(IndexMap<String, String>),
+}
+
 /// The `[settings]` table.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -80,6 +95,9 @@ pub struct Settings {
     /// How long one push may take, the hooks it runs included.
     #[serde(deserialize_with = "duration")]
     pub push_timeout: Duration,
+    /// How long one clone may take.
+    #[serde(deserialize_with = "duration")]
+    pub clone_timeout: Duration,
 }
 
 /// A `[host.<label>]` table: a column, and the hosts whose remotes are in it.
@@ -100,7 +118,7 @@ pub struct Host {
 struct RawProject {
     path: Option<String>,
     group: Option<String>,
-    url: Option<String>,
+    url: Option<Urls>,
     remote: IndexMap<String, Role>,
     branches: Option<Vec<String>>,
     hold: bool,
@@ -136,8 +154,8 @@ pub struct Project {
     pub path: PathBuf,
     /// The heading it is listed under.
     pub group: Option<String>,
-    /// Where to clone it from when `path` is not there.
-    pub url: Option<String>,
+    /// Its remotes' URLs by their names, for when `path` is not there: the first is cloned from.
+    pub urls: IndexMap<String, String>,
     /// The roles the file gives its remotes, by remote name; the rest have the default.
     pub remote: IndexMap<String, Role>,
     /// The branches kept in sync; [None] for every branch that follows a remote.
@@ -172,6 +190,9 @@ pub struct NewProject {
     pub group: Option<String>,
     #[serde(skip_serializing_if = "is_false")]
     pub hidden: bool,
+    /// Where another machine clones it from. The last key: a table of them comes after the rest.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<Urls>,
 }
 
 /// The document one [NewProject] is written as: `[project.<name>]`.
@@ -180,7 +201,37 @@ struct NewProjectDoc<'a> {
     project: IndexMap<&'a str, &'a NewProject>,
 }
 
+/// The document that gives one project its URLs and nothing else.
+#[derive(Serialize)]
+struct UrlsDoc<'a> {
+    project: IndexMap<&'a str, UrlsOnly<'a>>,
+}
+
+#[derive(Serialize)]
+struct UrlsOnly<'a> {
+    url: &'a Urls,
+}
+
 /* ===== reading ============================================================= */
+
+impl Urls {
+    /// `remotes` by their names as a file would have them; none of none.
+    pub fn of(remotes: IndexMap<String, String>) -> Option<Self> {
+        match remotes.len() {
+            0 => None,
+            1 if remotes.contains_key(ORIGIN) => remotes.into_values().next().map(Self::One),
+            _ => Some(Self::Named(remotes)),
+        }
+    }
+
+    /// The URLs by the names of their remotes.
+    pub fn named(self) -> IndexMap<String, String> {
+        match self {
+            Self::One(url) => IndexMap::from([(ORIGIN.to_string(), url)]),
+            Self::Named(remotes) => remotes,
+        }
+    }
+}
 
 impl Default for Settings {
     fn default() -> Self {
@@ -192,6 +243,7 @@ impl Default for Settings {
             connect_timeout: Duration::from_secs(5),
             fetch_timeout: Duration::from_secs(120),
             push_timeout: Duration::from_secs(300),
+            clone_timeout: Duration::from_secs(900),
         }
     }
 }
@@ -276,7 +328,7 @@ impl Project {
             name,
             path,
             group: raw.group,
-            url: raw.url,
+            urls: raw.url.map(Urls::named).unwrap_or_default(),
             remote: raw.remote,
             branches: raw.branches,
             hold: raw.hold,
@@ -311,6 +363,12 @@ fn is_false(flag: &bool) -> bool {
 pub fn render_project(name: &str, project: &NewProject) -> Result<String> {
     let doc = NewProjectDoc { project: IndexMap::from([(name, project)]) };
     toml::to_string(&doc).with_context(|| format!("project {name:?} cannot be written as TOML"))
+}
+
+/// The `[project.<name>]` table that gives the project called `name` its `urls`, as text for a file.
+pub fn render_urls(name: &str, urls: &Urls) -> Result<String> {
+    let doc = UrlsDoc { project: IndexMap::from([(name, UrlsOnly { url: urls })]) };
+    toml::to_string(&doc).with_context(|| format!("the URLs of project {name:?} cannot be written as TOML"))
 }
 
 /**
@@ -475,11 +533,12 @@ hold = true
     fn an_appended_project_reads_back() {
         let tmp = tempdir().unwrap();
         let file = tmp.path().join("deep").join("config.toml");
-        let plain = NewProject { path: "/srv/src/foo".into(), group: None, hidden: false };
+        let plain = NewProject { path: "/srv/src/foo".into(), group: None, hidden: false, url: None };
         assert_eq!(render_project("foo", &plain).unwrap(), "[project.foo]\npath = \"/srv/src/foo\"\n");
 
         append_project(&file, "foo", &plain).unwrap();
-        let odd = NewProject { path: "/srv/src/odd name".into(), group: Some("/srv/src".into()), hidden: true };
+        let both = IndexMap::from([("work".to_string(), "git@git.example.org:team/odd.git".to_string()), ("origin".to_string(), "/srv/git/odd.git".to_string())]);
+        let odd = NewProject { path: "/srv/src/odd name".into(), group: Some("/srv/src".into()), hidden: true, url: Urls::of(both.clone()) };
         append_project(&file, "odd.name", &odd).unwrap();
 
         let text = fs::read_to_string(&file).unwrap();
@@ -490,5 +549,29 @@ hold = true
         assert_eq!(odd.path, Path::new("/srv/src/odd name"));
         assert_eq!(odd.group.as_deref(), Some("/srv/src"));
         assert!(odd.hidden && !config.project("foo").unwrap().hidden);
+        assert_eq!(odd.urls, both, "in the order written: the first is cloned from");
+        assert!(config.project("foo").unwrap().urls.is_empty());
+    }
+
+    #[test]
+    fn one_url_is_the_origins_and_a_table_names_each_remote() {
+        let text = "[project.foo]\npath = \"/srv/foo\"\nurl = \"git@example.com:alice/foo.git\"\n\
+                    [project.bar]\npath = \"/srv/bar\"\nurl = { work = \"git@git.example.org:team/bar.git\", origin = \"git@example.com:alice/bar.git\" }\n";
+        let config = config(&[layer("config.toml", text)]).unwrap();
+        let urls = |name: &str| -> Vec<(&str, &str)> {
+            config.project(name).unwrap().urls.iter().map(|(name, url)| (name.as_str(), url.as_str())).collect()
+        };
+        assert_eq!(urls("foo"), [("origin", "git@example.com:alice/foo.git")]);
+        assert_eq!(urls("bar"), [("work", "git@git.example.org:team/bar.git"), ("origin", "git@example.com:alice/bar.git")]);
+
+        // as a file would have them again
+        let one = Urls::of(config.project("foo").unwrap().urls.clone()).unwrap();
+        assert_eq!(render_urls("foo", &one).unwrap(), "[project.foo]\nurl = \"git@example.com:alice/foo.git\"\n");
+        let named = Urls::of(config.project("bar").unwrap().urls.clone()).unwrap();
+        let written: String = render_urls("bar", &named).unwrap();
+        let again = Config::from_layers(&[layer("urls.toml", &written), layer("config.toml", "[project.bar]\npath = \"/srv/bar\"\n")], "config.toml".into());
+        assert_eq!(again.unwrap().project("bar").unwrap().urls, config.project("bar").unwrap().urls, "{written}");
+        assert_eq!(Urls::of(IndexMap::new()), None);
+        assert!(error("[project.foo]\npath = \"/srv/foo\"\nurl = 3\n").contains("url"));
     }
 }

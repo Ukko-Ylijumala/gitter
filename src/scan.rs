@@ -18,7 +18,7 @@ use std::{
 };
 
 use crate::{
-    config::{Config, NewProject},
+    config::{Config, NewProject, ORIGIN, Urls},
     git::{self, Remote},
     giturl::RemoteUrl,
     paths::abbreviate_home,
@@ -113,11 +113,29 @@ pub fn scan(config: &Config, roots: &[PathBuf], opts: &ScanOpts) -> Result<Scann
                 path: abbreviate_home(&repo),
                 group: repo.parent().map(abbreviate_home),
                 hidden: mostly_others(&repo, &opts.authors)?,
+                url: sources(&repo, &remotes),
             };
             scanned.new.push((name, project));
         }
     }
     Ok(scanned)
+}
+
+/**
+Where another machine would clone the repository at `repo` from: the URLs
+of its `remotes`, first that of the one the branch checked out follows,
+then its `origin`'s, then the rest as git lists them.
+*/
+pub fn sources(repo: &Path, remotes: &[Remote]) -> Option<Urls> {
+    let followed: Option<String> = git::current_branch(repo).and_then(|branch| git::upstream_remote(repo, &branch));
+    let rank = |remote: &&Remote| match &remote.name {
+        name if Some(name) == followed.as_ref() => 0,
+        name if name == ORIGIN => 1,
+        _ => 2,
+    };
+    let mut ordered: Vec<&Remote> = remotes.iter().collect();
+    ordered.sort_by_key(rank);
+    Urls::of(ordered.into_iter().map(|remote| (remote.name.clone(), remote.url.clone())).collect())
 }
 
 /// A path to compare with another by: what it resolves to, or itself if it does not.
@@ -236,6 +254,15 @@ mod tests {
         let (_, foo) = &hers.new[1];
         assert_eq!(foo.path, root.join("foo").display().to_string());
         assert_eq!(foo.group.as_deref(), Some(root.display().to_string().as_str()));
+        assert_eq!(foo.url, Some(Urls::One("git@example.com:alice/foo.git".to_string())));
+
+        // where to clone it from: what the branch follows before the origin, that before the rest
+        let (_, baz) = &hers.new[0];
+        let named = |urls: &Option<Urls>| -> Vec<String> { urls.clone().unwrap().named().into_keys().collect() };
+        assert_eq!(named(&baz.url), ["origin", "fork"]);
+        both.git(&["config", "branch.main.remote", "fork"]);
+        assert_eq!(named(&sources(both.path(), &git::remotes(both.path()).unwrap())), ["fork", "origin"]);
+        assert_eq!(all.new[1].1.url, None, "no remote, nowhere to clone from");
     }
 
     #[test]

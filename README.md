@@ -5,9 +5,9 @@ who works on more than one machine and uses the remotes to carry the work
 between them.
 
 **Status: early.** The configuration, the inventory of projects, their
-status, the TUI that shows it, fetching and syncing, and the `status` /
-`fetch` / `sync` / `arrive` / `leave` / `list` / `scan` / `add` commands
-are there. Cloning a project that is not on this machine yet is not.
+status, the TUI that shows it, fetching, syncing and cloning what is not
+on this machine yet, and the `status` / `fetch` / `sync` / `arrive` /
+`leave` / `clone` / `urls` / `list` / `scan` / `add` commands are there.
 
 ## Configuration
 
@@ -28,6 +28,7 @@ key_lifetime = "1h"     # a key unlocked here stays in the agent this long; "0" 
 connect_timeout = "5s"  # a host that does not answer in this time is offline
 fetch_timeout = "2m"    # one fetch may take this long
 push_timeout = "5m"     # and one push this long, its hooks included
+clone_timeout = "15m"   # and one clone this long
 
 # The columns, in this order: a label, and the hosts whose remotes it holds.
 [host.forge]
@@ -50,6 +51,11 @@ branches = ["main"]             # default: every branch that follows a remote
 hold = true                     # not pushed when everything is, only when asked by name
 hidden = true                   # kept in sync, but off the list
 skip = true                     # not wanted on this machine
+
+[project.baz]
+path = "~/src/baz"
+# A URL for each remote by its name; the first is the one cloned from.
+url = { origin = "git@example.com:alice/baz.git", work = "git@git.example.org:team/baz.git" }
 ```
 
 - A project's remotes are read from its repository. The file names one
@@ -100,6 +106,8 @@ read again every half a minute, and on `r`.
 | `Y` | sync every project listed |
 | `p` | push the project everywhere, its mirrors too; on a host's column to its remote there |
 | `P` | push every project listed everywhere |
+| `c` | clone the project, when it is not on this machine |
+| `C` | clone every project listed that is not on this machine |
 | `H` | hold the project, or let it go |
 | `m` | on a host's column: the remote there `sync`, `mirror` or `ignore`, round |
 | `X` | call what is under way off |
@@ -194,6 +202,30 @@ without writing to the configuration file: what they toggle is kept in
 the state file and laid over the configuration wherever it is read. `m`
 back to the role the configuration gives takes the entry out again.
 
+## Cloning
+
+A project whose `path` is not there is listed as `not cloned here`, and
+is cloned from its `url`: `c` and `C` in the TUI, which say from where
+and into where first, or `gitter clone`. One `url` is the project's
+`origin`. A table of them names each remote: the first is cloned from,
+so the branch checked out follows it, and the others are added to the
+clone and fetched, each with the role the configuration gives it (a
+`mirror`, without a word from it).
+
+A clone asks its host first like a fetch does, and may take
+`clone_timeout`. One that fails, runs out of time or is called off leaves
+nothing at the path. Nothing is cloned over what is there, and a project
+with `skip = true` is never cloned.
+
+`scan` and `add` write the `url` of a project from its remotes, so a
+list made on one machine can be cloned from on the next. For projects
+the configuration already has, `gitter urls` prints the same as tables
+of their own, to be kept in a file the configuration includes:
+
+```
+gitter urls > ~/dotfiles/gitter-urls.toml
+```
+
 ## Commands
 
 ```
@@ -202,6 +234,8 @@ gitter fetch [PROJECT...] [--all] [--no-prompt]
 gitter sync [PROJECT...] [--all] [-n] [--mirrors] [--rebase | --merge]
 gitter arrive [PROJECT...] [--all] [-n]
 gitter leave [PROJECT...] [--all] [-n]
+gitter clone [PROJECT...] [--all] [-n]
+gitter urls
 gitter list [--all]
 gitter scan DIR... [--owner NAME]... [--author TEXT]... [--depth N]
 gitter add [DIR] [--name NAME] [--group GROUP] [--hidden]
@@ -250,6 +284,12 @@ though it is held. They exit with:
 | 1 | a fetch, a step or a push failed |
 | 2 | nothing failed, but something was left as it is: a diverged branch, a held project; for `leave`, anything that is still only on this machine |
 | 3 | nothing failed or was left, but a host was offline or locked and its remotes passed over |
+
+`clone` clones the projects named, or without names every one that is
+not on this machine (and not hidden, without `--all`); see
+[Cloning](#cloning). `-n` says what would be cloned from where. It exits
+like a sync does: 2 when a project was left, for having no `url`, being
+skipped, or having something at its path already.
 
 `scan` prints `[project.*]` tables for the repositories under the
 directories that the configuration does not have yet, so its output can

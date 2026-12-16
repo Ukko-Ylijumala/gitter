@@ -22,7 +22,7 @@ use strum::IntoEnumIterator;
 
 use super::app::{App, Col, Dialog, Diverged, Errand, Row, columns};
 use crate::{
-    config::Role,
+    config::{Project, Role},
     inventory::{Checkout, Place, RemoteInfo},
     paths::abbreviate_home,
     report::{NONE, Report, against, age, ago, committed},
@@ -83,6 +83,7 @@ static HINTS: &[(&str, &str)] = &[
     ("f", "fetch"),
     ("F", "fetch all"),
     ("p", "push"),
+    ("c", "clone"),
     ("s", "sort"),
     ("L", "log"),
     ("!", "attention"),
@@ -122,6 +123,9 @@ static HELP: &str = "\
                    a host's column to its remote there
  P               push every project listed everywhere: before
                    leaving this machine
+ c               clone the project, when it is not on this machine:
+                   from the url the configuration has for it
+ C               clone every project listed that is not here
  H               hold the project, or let it go
  m               on a host's column: the remote there synced with,
                    a mirror, ignored
@@ -188,6 +192,14 @@ pub fn draw(frame: &mut Frame, app: &mut App, now: SystemTime) {
             });
             frame.render_stateful_widget(popup, frame.area(), scroll);
         }
+        Some(Dialog::Clone { projects, scroll }) => {
+            let title: String = match projects.as_slice() {
+                [one] => format!("clone {}", one.name),
+                many => format!("clone {} projects", many.len()),
+            };
+            let popup = HelpPopup::new(clone_text(projects)).title(title).style(Color::Yellow).footer(PUSH_KEYS);
+            frame.render_stateful_widget(popup, frame.area(), scroll);
+        }
         Some(Dialog::Diverged { errand, choice }) => {
             let dialog = ConfirmDialog::new("diverged", diverged_text(errand, *choice)).hint(DIVERGED_KEYS).style(Color::Yellow);
             frame.render_widget(dialog, frame.area());
@@ -246,6 +258,20 @@ fn plan_text(plans: &[Plan]) -> Text<'static> {
     Text::from(lines)
 }
 
+/// The projects to clone, a project a heading: from where, into where, and its other remotes.
+fn clone_text(projects: &[&Project]) -> Text<'static> {
+    let mut lines: Vec<Line> = Vec::new();
+    for project in projects {
+        lines.push(Line::styled(project.name.clone(), BOLD));
+        lines.push(Line::raw(format!("  into {}", abbreviate_home(&project.path))));
+        for (i, (name, url)) in project.urls.iter().enumerate() {
+            let what: &str = if i == 0 { "from" } else { " and" };
+            lines.push(Line::from(vec![Span::raw(format!("  {what} {name}  ")), Span::styled(url.clone(), DIM)]));
+        }
+    }
+    Text::from(lines)
+}
+
 /// The question of a branch that has diverged, with the choice marked.
 fn diverged_text(errand: &Errand, choice: Diverged) -> Text<'static> {
     let name: &str = errand.projects.first().map_or("", |project| project.name.as_str());
@@ -286,7 +312,11 @@ fn status_bar<'a>(app: &'a App, now: SystemTime) -> StatusBar<'a> {
     let left: Line = match (app.sweeping, app.toast.line(), app.reading) {
         (true, _, _) if app.syncing && app.tally.jobs == 0 => Line::from(pill("syncing", BUSY)),
         (true, _, _) => {
-            let what: &str = if app.syncing { "pushing" } else { "fetching" };
+            let what: &str = match (app.syncing, app.cloning) {
+                (true, _) => "pushing",
+                (false, true) => "cloning",
+                (false, false) => "fetching",
+            };
             Line::from(pill(format!("{what} {}/{}", app.tally.ended(), app.tally.jobs), BUSY))
         }
         (false, Some(line), _) => line,
@@ -364,7 +394,11 @@ fn table_row(app: &App, row: &Row, now: SystemTime) -> TableRow<'static> {
             (None, _) => BAD,
         },
     );
-    let mut cells: Vec<Line> = vec![Line::from(project.name.clone()), Line::from(report.branch_label()), Line::from(local)];
+    let local: Line = match app.clone_job(report) {
+        Some(JobState::Running) => Line::from(vec![Span::styled(RUNNING_MARK, AHEAD), Span::styled("being cloned", AHEAD)]),
+        job => Line::from(job_span(job).into_iter().chain([local]).collect::<Vec<Span>>()),
+    };
+    let mut cells: Vec<Line> = vec![Line::from(project.name.clone()), Line::from(report.branch_label()), local];
     cells.extend(app.survey.places.iter().map(|place| place_cell(app, report, head, place, now)));
     cells.push(match app.oldest_fetch(report).filter(|_| status.is_some()) {
         Some(when) => fetched_span(when, app.config.settings.stale_after, now).into(),
@@ -474,8 +508,11 @@ fn detail(app: &App, report: &Report, place: Option<&Place>, now: SystemTime) ->
     }
     match (&report.item.checkout, &report.status) {
         (Checkout::Missing, _) => {
-            if let Some(url) = &project.url {
-                lines.push(labelled("from", [Span::raw(url.clone())]));
+            for (i, (name, url)) in project.urls.iter().enumerate() {
+                lines.push(labelled(if i == 0 { "from" } else { "" }, [Span::raw(format!("{name}  ")), Span::styled(url.clone(), DIM)]));
+            }
+            if let Some(JobState::Failed(why)) = app.clone_job(report) {
+                lines.push(Line::styled(format!("clone failed: {why}"), BAD));
             }
         }
         (Checkout::Broken(why), _) => lines.push(Line::styled(why.clone(), BAD)),
@@ -777,6 +814,34 @@ mod tests {
         let screen = render(&mut app, 130, 34);
         assert!(line_with(&screen, "push 3 projects").contains("┌ push 3 projects "), "{screen:#?}");
         assert!(line_with(&screen, "to backup").contains("main: push 3 to backup"));
+    }
+
+    #[test]
+    fn a_clone_says_from_where_and_into_where_before_it_is_begun() {
+        let config = fake::config();
+        let state = State::default();
+        let mut app = App::new(&config, fake::survey(&config), &state);
+        press(&mut app, KeyCode::End);
+        let screen = render(&mut app, 130, 20);
+        assert!(line_with(&screen, "from").contains("from    origin  git@example.com:alice/epsilon.git"), "{screen:#?}");
+        press(&mut app, KeyCode::Char('c'));
+        let screen = render(&mut app, 130, 20);
+        assert!(line_with(&screen, "clone epsilon").contains("┌ clone epsilon "), "{screen:#?}");
+        assert!(line_with(&screen, "into").contains("into /nowhere/epsilon"));
+        assert!(line_with(&screen, "from origin").contains("from origin  git@example.com:alice/epsilon.git"));
+
+        let Action::Clone(projects) = app.key(KeyEvent::from(KeyCode::Enter)) else { panic!("no go") };
+        app.begin_clone(&projects);
+        let clone = |state: JobState| Event::Job { project: "epsilon", remote: "origin".to_string(), kind: Kind::Clone, state };
+        app.sweep_event(clone(JobState::Queued));
+        app.sweep_event(clone(JobState::Running));
+        let screen = render(&mut app, 130, 20);
+        assert!(line_with(&screen, "│epsilon").contains("⟳ being cloned"), "{screen:#?}");
+        assert!(screen[19].starts_with(" cloning 0/1 "), "{}", screen[19]);
+        app.sweep_event(clone(JobState::Failed("no such repository".to_string())));
+        let screen = render(&mut app, 130, 20);
+        assert!(line_with(&screen, "│epsilon").contains("✗ not cloned here"), "{screen:#?}");
+        assert!(line_with(&screen, "clone failed").contains("clone failed: no such repository"));
     }
 
     #[test]

@@ -6,16 +6,16 @@ use clap::Parser;
 use gitter::{
     args::{Cli, Cmd, Which},
     askpass::{ASKPASS_ENV, carry},
-    config::{Config, NewProject, OnDiverged, Project, Role, append_project, render_project},
+    config::{Config, NewProject, OnDiverged, Project, Role, Urls, append_project, render_project, render_urls},
     git,
     inventory::{Checkout, Place},
     paths::{RunDir, abbreviate_home, state_file},
     report::{DETACHED, NONE, Report, Survey, ago, committed},
-    scan::{ScanOpts, scan},
+    scan::{ScanOpts, scan, sources},
     ssh::Ask,
     state::State,
     status::{Branch, Standing},
-    sweep::{Event, HostState, Job, JobState, Kind, Sweeper, fetches, fetches_for},
+    sweep::{Event, HostState, Job, JobState, Kind, Sweeper, clone_of, fetches, fetches_for},
     sync::{Plan, Resolve, Want, plan},
     tui,
 };
@@ -37,6 +37,7 @@ const EXIT_PARTIAL: u8 = 3;
 /// How a run went, in numbers.
 #[derive(Debug, Default)]
 struct Tally {
+    cloned: usize,
     fetched: usize,
     /// Steps done that needed no remote.
     moved: usize,
@@ -101,6 +102,8 @@ fn run(cli: Cli) -> Result<ExitCode> {
         }
         Some(Cmd::Arrive { which }) => sync(config, state, &which, Want::ARRIVE, false, no_prompt),
         Some(Cmd::Leave { which }) => sync(config, state, &which, Want::LEAVE, true, no_prompt),
+        Some(Cmd::Clone { which }) => clone(config, state, &which, no_prompt),
+        Some(Cmd::Urls) => print_urls(config).map(|()| ExitCode::SUCCESS),
         Some(Cmd::List { all }) => list(config, all).map(|()| ExitCode::SUCCESS),
         Some(Cmd::Scan { roots, owner, author, depth }) => {
             print_scan(config, &roots, &ScanOpts { depth, owners: owner, authors: author }).map(|()| ExitCode::SUCCESS)
@@ -246,6 +249,7 @@ impl Tally {
     /// The numbers in words, those that are nothing left out.
     fn summary(&self) -> String {
         let counted = [
+            (self.cloned, "cloned"),
             (self.fetched, "fetched"),
             (self.moved, "updated here"),
             (self.pushed, "pushed"),
@@ -280,11 +284,17 @@ impl Session {
     }
 }
 
+/// Whether the configuration has every project of `names`; which it lacks, if not.
+fn known(config: &Config, names: &[String]) -> Result<()> {
+    match names.iter().find(|name| config.project(name).is_none()) {
+        Some(unknown) => bail!("no project {unknown:?} in {}", config.file.display()),
+        None => Ok(()),
+    }
+}
+
 /// The projects a command is of: those named, else all that are not skipped, nor hidden unless `all`.
 fn chosen<'a>(config: &'a Config, names: &[String], all: bool) -> Result<Vec<Report<'a>>> {
-    if let Some(unknown) = names.iter().find(|name| config.project(name).is_none()) {
-        bail!("no project {unknown:?} in {}", config.file.display());
-    }
+    known(config, names)?;
     let wanted = |report: &Report| match names.is_empty() {
         true => !report.project().skip && (all || !report.project().hidden),
         false => names.contains(&report.project().name),
@@ -312,6 +322,10 @@ fn told(config: &Config, tally: &Mutex<Tally>, event: Event) {
                 true => println!("{project}/{remote}: had it all"),
                 false => println!("{project}/{remote}: pushed {took}"),
             }
+        }
+        Event::Job { project, remote, kind: Kind::Clone, state: JobState::Done(_) } => {
+            tally.cloned += 1;
+            println!("{project}: cloned from {remote}");
         }
         Event::Job { project, remote, kind, state: JobState::Failed(why) } => {
             tally.failed += 1;
@@ -440,6 +454,82 @@ fn only_here(config: &Config, projects: &[&Project]) -> usize {
     lines.len()
 }
 
+/* ===== clone =============================================================== */
+
+/**
+`gitter clone`: the projects named, or all that are not on this machine,
+cloned from where the configuration says, each with all the remotes it
+names. One that cannot be is said, and counts as left.
+*/
+fn clone(config: &Config, state: &State, which: &Which, no_prompt: bool) -> Result<ExitCode> {
+    if no_projects(config) {
+        return Ok(ExitCode::SUCCESS);
+    }
+    known(config, &which.projects)?;
+    let asked = |project: &&Project| match which.projects.is_empty() {
+        true => !project.skip && (which.all || !project.hidden) && !project.path.exists(),
+        false => which.projects.contains(&project.name),
+    };
+    let mut tally = Tally::default();
+    let mut projects: Vec<&Project> = Vec::new();
+    for project in config.projects.iter().filter(asked) {
+        match clone_of(project) {
+            Ok(job) => {
+                if which.dry_run {
+                    println!("{}: would: clone from {} ({}) into {}", project.name, job.remote, job.url, abbreviate_home(&project.path));
+                }
+                projects.push(project);
+            }
+            Err(why) => {
+                tally.left += 1;
+                println!("{}: left: {why}", project.name);
+            }
+        }
+    }
+    if which.dry_run {
+        println!("\n{} to clone, {} left as they are; nothing was done", projects.len(), tally.left);
+        return Ok(tally.exit());
+    }
+    if projects.is_empty() && tally.left == 0 {
+        println!("every project is on this machine");
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let tally: Mutex<Tally> = Mutex::new(tally);
+    if !projects.is_empty() {
+        let session = Session::new(no_prompt);
+        session.sweeper(state).clone(config, &projects, &|event| told(config, &tally, event));
+    }
+    let tally: Tally = tally.into_inner().unwrap_or_else(PoisonError::into_inner);
+    println!("\n{}", tally.summary());
+    Ok(tally.exit())
+}
+
+/**
+`gitter urls`: for each project that is here, the URLs of its remotes as
+a `[project.*]` table, unless the configuration has them so already. For
+a file the configuration includes: what it says of a project itself goes
+over that.
+*/
+fn print_urls(config: &Config) -> Result<()> {
+    let (mut written, mut same): (usize, usize) = (0, 0);
+    for project in config.projects.iter().filter(|project| !project.skip && project.path.exists()) {
+        let Ok(remotes) = git::remotes(&project.path) else { continue };
+        let Some(urls) = sources(&project.path, &remotes) else { continue };
+        if urls.clone().named() == project.urls {
+            same += 1;
+            continue;
+        }
+        if written > 0 {
+            println!();
+        }
+        print!("{}", render_urls(&project.name, &urls)?);
+        written += 1;
+    }
+    eprintln!("URLs written for {written}; {same} more have theirs in {} already", config.file.display());
+    Ok(())
+}
+
 /// The word the configuration has for when `host` cannot be reached, as it is said after the reason.
 fn host_note(config: &Config, host: &str) -> String {
     let note: Option<&String> = config.label_of(host).and_then(|label| config.hosts.get(label)).and_then(|host| host.note.as_ref());
@@ -493,7 +583,8 @@ fn add(config: &Config, dir: Option<&Path>, name: Option<String>, group: Option<
         bail!("{} is already the project {:?}", top.display(), project.name);
     }
 
-    let project = NewProject { path: abbreviate_home(&top), group, hidden };
+    let url: Option<Urls> = sources(&top, &git::remotes(&top)?);
+    let project = NewProject { path: abbreviate_home(&top), group, hidden, url };
     append_project(&config.file, &name, &project)?;
     println!("added {name:?} ({}) to {}", project.path, config.file.display());
     Ok(())

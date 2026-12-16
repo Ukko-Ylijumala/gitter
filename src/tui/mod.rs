@@ -6,7 +6,7 @@ The TUI: every project a row, every host a column, and where each stands
 as of the last fetch of each remote. It reads the repositories on disk,
 again every now and then and when asked; it fetches when asked, and
 brings a project and its remotes level when asked and the plan it shows
-first is agreed to.
+first is agreed to. A project that is not on this machine it clones.
 */
 
 pub mod app;
@@ -164,6 +164,13 @@ pub fn run(base: &Config, state: &State, state_error: Option<String>, no_prompt:
                             app.begin_sync(&errand);
                             let (tell, sweeper, config) = (tell(), &sweeper, app.config);
                             scope.spawn(move || sweeper.sync(config, &errand.projects, &errand.want, &tell));
+                        }
+                        Action::Clone(projects) => {
+                            app.begin_clone(&projects);
+                            // a clone may bring a host no column is there for yet
+                            outdated = true;
+                            let (tell, sweeper, config) = (tell(), &sweeper, app.config);
+                            scope.spawn(move || sweeper.clone(config, &projects, &tell));
                         }
                         Action::Reconfigure => {
                             app.config = laid(base, state);

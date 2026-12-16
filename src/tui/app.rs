@@ -26,11 +26,11 @@ use super::query;
 use crate::{
     askpass::Question,
     config::{Config, OnDiverged, Project, Role},
-    inventory::{Place, RemoteInfo, role_of},
+    inventory::{Checkout, Place, RemoteInfo, role_of},
     report::{Report, Survey, against},
     state::State,
     status::{Against, Standing},
-    sweep::{Event, HostState, Job, JobState, Kind, Skip, fetches, fetches_for},
+    sweep::{Event, HostState, Job, JobState, Kind, Skip, clone_of, fetches, fetches_for},
     sync::{Plan, Resolve, Want, Why, plan},
 };
 
@@ -74,6 +74,8 @@ pub enum Action<'a> {
     Fetch(Vec<Job<'a>>),
     /// Bring these projects and their remotes level: the plan was agreed to.
     Sync(Errand<'a>),
+    /// Clone these projects, which are not on this machine: that was agreed to.
+    Clone(Vec<&'a Project>),
     /// Call what is under way off.
     Stop,
     /// Something was toggled that the configuration is read with: read it again.
@@ -105,6 +107,8 @@ pub enum Dialog<'a> {
     Diverged { errand: Errand<'a>, choice: Diverged },
     /// What would be done, project by project: go, or not.
     Plan { errand: Errand<'a>, plans: Vec<Plan<'a>>, scroll: Scroll },
+    /// The projects that would be cloned, from where and into where: go, or not.
+    Clone { projects: Vec<&'a Project>, scroll: Scroll },
 }
 
 /// Something ssh asks, and where the answer goes; none declines.
@@ -121,6 +125,7 @@ pub struct Tally {
     pub jobs: usize,
     pub fetched: usize,
     pub pushed: usize,
+    pub cloned: usize,
     pub failed: usize,
     pub skipped: usize,
     /// Steps of a sync that needed no remote: done, and not.
@@ -160,9 +165,10 @@ pub struct App<'a> {
     pub hosts: HashMap<String, HostState>,
     /// Where the fetch of each remote is, or ended: by project and remote.
     pub jobs: HashMap<(String, String), JobState>,
-    /// Whether a fetch or a sync is under way, and whether it is a sync.
+    /// Whether a fetch, a sync or a clone is under way, and whether it is a sync, or a clone.
     pub sweeping: bool,
     pub syncing: bool,
+    pub cloning: bool,
     pub tally: Tally,
     /// The configuration as its files have it, without what was toggled here.
     pub base: &'a Config,
@@ -187,7 +193,7 @@ pub struct App<'a> {
 impl Tally {
     /// How many of the jobs have ended, one way or another.
     pub fn ended(&self) -> usize {
-        self.fetched + self.pushed + self.failed + self.skipped
+        self.fetched + self.pushed + self.cloned + self.failed + self.skipped
     }
 }
 
@@ -213,7 +219,7 @@ impl Dialog<'_> {
     pub fn steps(&self) -> usize {
         match self {
             Self::Plan { plans, .. } => plans.iter().map(|plan| plan.steps.len()).sum(),
-            Self::Diverged { .. } => 0,
+            Self::Diverged { .. } | Self::Clone { .. } => 0,
         }
     }
 }
@@ -281,6 +287,7 @@ impl<'a> App<'a> {
             jobs: HashMap::new(),
             sweeping: false,
             syncing: false,
+            cloning: false,
             tally: Tally::default(),
             base: config,
             pending: None,
@@ -522,6 +529,8 @@ impl<'a> App<'a> {
             KeyCode::Char('Y') => return self.sync_listed(Want::SYNC),
             KeyCode::Char('p') => return self.sync_selected(Want { held: true, ..Want::LEAVE }),
             KeyCode::Char('P') => return self.sync_listed(Want::LEAVE),
+            KeyCode::Char('c') => return self.clone_selected(),
+            KeyCode::Char('C') => return self.clone_listed(),
             KeyCode::Char('H') => return self.toggle_hold(),
             KeyCode::Char('m') => return self.next_role(),
             KeyCode::Char('X') if self.sweeping => {
@@ -668,6 +677,7 @@ impl<'a> App<'a> {
         self.last_prompt = None;
         self.sweeping = true;
         self.syncing = syncing;
+        self.cloning = false;
         self.called_off = false;
         self.tally = Tally::default();
     }
@@ -704,13 +714,17 @@ impl<'a> App<'a> {
                             false => format!("{project}/{remote}: pushed {took}"),
                         });
                     }
+                    (JobState::Done(_), Kind::Clone) => {
+                        self.tally.cloned += 1;
+                        self.log.info(format!("{project}: cloned from {remote}"));
+                    }
                     (JobState::Failed(why), _) => {
                         self.tally.failed += 1;
                         self.log.error(format!("{project}/{remote}: {kind} failed: {why}"));
                     }
                     (JobState::Skipped(_), _) => self.tally.skipped += 1,
-                    // what a sync pushes is known only as it goes
-                    (JobState::Queued, _) if self.syncing => self.tally.jobs += 1,
+                    // what a sync pushes is known only as it goes, and what a clone fetches after it
+                    (JobState::Queued, _) if self.syncing || self.cloning => self.tally.jobs += 1,
                     (JobState::Queued | JobState::Running, _) => {}
                 }
                 self.jobs.insert((project.to_string(), remote), state);
@@ -745,6 +759,7 @@ impl<'a> App<'a> {
         let tally: Tally = self.tally;
         let failed: usize = tally.failed + tally.stuck;
         let counted = [
+            (tally.cloned, "cloned"),
             (tally.fetched, "fetched"),
             (tally.moved, "updated here"),
             (tally.pushed, "pushed"),
@@ -753,7 +768,7 @@ impl<'a> App<'a> {
             (tally.skipped, "passed over"),
         ];
         // a fetch says how many it fetched though that is none
-        let said = |(n, word): &(usize, &str)| *n > 0 || (!self.syncing && *word == "fetched");
+        let said = |(n, word): &(usize, &str)| *n > 0 || (!self.syncing && !self.cloning && *word == "fetched");
         let parts: Vec<String> = counted.iter().filter(|part| said(part)).map(|(n, word)| format!("{n} {word}")).collect();
         let mut word: String = if parts.is_empty() { "nothing was to be done".to_string() } else { parts.join(", ") };
         let stranded: usize = self.survey.reports.iter().filter(|report| self.stranded(report)).count();
@@ -771,6 +786,7 @@ impl<'a> App<'a> {
         self.log.push(level, word.clone());
         self.toast.show(level, word);
         self.syncing = false;
+        self.cloning = false;
 
         if let Some(errand) = self.pending.take()
             && !self.called_off
@@ -871,6 +887,74 @@ impl<'a> App<'a> {
         self.dialog = Some(Dialog::Plan { errand, plans, scroll: Scroll::new() });
     }
 
+    /* ===== cloning ========================================================= */
+
+    /// The cursor's project, when it is not on this machine: from where the configuration says.
+    fn clone_selected(&mut self) -> Action<'a> {
+        let Some(report) = self.selected() else { return Action::None };
+        let project: &'a Project = report.project();
+        let why: Option<String> = match (&report.item.checkout, clone_of(project)) {
+            (Checkout::Missing, Ok(_)) => None,
+            (Checkout::Missing, Err(why)) => Some(format!("{}: not cloned: {why}", project.name)),
+            _ => Some(format!("{} is on this machine already", project.name)),
+        };
+        match why {
+            Some(why) => {
+                self.toast.info(why);
+                Action::None
+            }
+            None => self.propose_clone(vec![project]),
+        }
+    }
+
+    /// Every project listed that is not on this machine and can be cloned.
+    fn clone_listed(&mut self) -> Action<'a> {
+        let missing: Vec<&'a Project> = self
+            .rows
+            .iter()
+            .filter_map(|row| self.report(row))
+            .filter(|report| matches!(report.item.checkout, Checkout::Missing) && !report.project().skip)
+            .map(Report::project)
+            .collect();
+        let projects: Vec<&'a Project> = missing.iter().copied().filter(|project| clone_of(project).is_ok()).collect();
+        if projects.is_empty() {
+            self.toast.info(match missing.len() {
+                0 => "every project listed is on this machine".to_string(),
+                n => format!("{n} not on this machine, and nothing to clone them with (L: the log says why)"),
+            });
+        }
+        for project in missing.iter().filter(|project| !projects.contains(project)) {
+            if let Err(why) = clone_of(project) {
+                self.log.warn(format!("{}: not cloned: {why}", project.name));
+            }
+        }
+        if projects.is_empty() { Action::None } else { self.propose_clone(projects) }
+    }
+
+    fn propose_clone(&mut self, projects: Vec<&'a Project>) -> Action<'a> {
+        if !self.busy() {
+            self.dialog = Some(Dialog::Clone { projects, scroll: Scroll::new() });
+        }
+        Action::None
+    }
+
+    /// The clone of `projects` begins.
+    pub fn begin_clone(&mut self, projects: &[&Project]) {
+        self.jobs.retain(|(project, _), _| !projects.iter().any(|asked| asked.name == *project));
+        self.begin(false);
+        self.cloning = true;
+        self.log.info(match projects {
+            [one] => format!("cloning {}", one.name),
+            many => format!("cloning {} projects", many.len()),
+        });
+    }
+
+    /// Where the clone of the project of `report` is, if one was asked for and it is not here yet.
+    pub fn clone_job(&self, report: &Report) -> Option<&JobState> {
+        let from: &String = report.project().urls.keys().next()?;
+        self.job(report, from).filter(|_| matches!(report.item.checkout, Checkout::Missing))
+    }
+
     /// A key while something is put to the user.
     fn dialog_key(&mut self, key: KeyEvent) -> Action<'a> {
         let Some(dialog) = self.dialog.take() else { return Action::None };
@@ -893,6 +977,11 @@ impl<'a> App<'a> {
             (Dialog::Plan { errand, plans, mut scroll }, _) => {
                 _ = scroll.key(key);
                 self.dialog = Some(Dialog::Plan { errand, plans, scroll });
+            }
+            (Dialog::Clone { projects, .. }, KeyCode::Enter | KeyCode::Char('y')) => return Action::Clone(projects),
+            (Dialog::Clone { projects, mut scroll }, _) => {
+                _ = scroll.key(key);
+                self.dialog = Some(Dialog::Clone { projects, scroll });
             }
             (Dialog::Diverged { mut errand, choice }, KeyCode::Enter) => {
                 errand.want.resolve = choice.resolve();
@@ -1041,7 +1130,7 @@ impl<'a> App<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{inventory::Checkout, tui::fake};
+    use crate::tui::fake;
 
     fn press<'a>(app: &mut App<'a>, code: KeyCode) -> Action<'a> {
         app.key(KeyEvent::new(code, KeyModifiers::NONE))
@@ -1547,6 +1636,46 @@ mod tests {
         remotes[1].role = Role::Sync;
         assert_eq!(press(&mut app, KeyCode::Char('m')), Action::Reconfigure);
         assert_eq!(state.role("alpha", "backup"), None);
+    }
+
+    #[test]
+    fn a_project_that_is_not_here_is_cloned_when_that_is_agreed_to() {
+        let config = fake::config();
+        let state = State::default();
+        let mut app = App::new(&config, fake::survey(&config), &state);
+        assert_eq!(press(&mut app, KeyCode::Char('c')), Action::None);
+        assert_eq!(app.toast.get().unwrap().1, "gamma is on this machine already");
+        assert!(app.dialog.is_none());
+
+        _ = press(&mut app, KeyCode::End);
+        assert_eq!(press(&mut app, KeyCode::Char('c')), Action::None, "asked first");
+        assert!(matches!(&app.dialog, Some(Dialog::Clone { projects, .. }) if projects.len() == 1), "{:?}", app.dialog);
+        _ = press(&mut app, KeyCode::Esc);
+        assert!(app.dialog.is_none());
+        _ = press(&mut app, KeyCode::Char('C'));
+        let Action::Clone(projects) = press(&mut app, KeyCode::Enter) else { panic!("no go") };
+        assert_eq!(projects.iter().map(|project| project.name.as_str()).collect::<Vec<_>>(), ["epsilon"]);
+
+        app.begin_clone(&projects);
+        assert!(app.sweeping && app.cloning);
+        let clone = |state: JobState| Event::Job { project: "epsilon", remote: "origin".to_string(), kind: Kind::Clone, state };
+        app.sweep_event(clone(JobState::Queued));
+        app.sweep_event(clone(JobState::Running));
+        assert_eq!(app.clone_job(&app.survey.reports[4]), Some(&JobState::Running));
+        assert_eq!((app.tally.jobs, app.tally.ended()), (1, 0));
+        app.sweep_event(clone(JobState::Done(String::new())));
+        app.sweep_event(Event::Finished);
+        assert!(!app.sweeping && !app.cloning);
+        assert_eq!(app.toast.get().unwrap().1, "1 cloned");
+        let logged: Vec<String> = app.log.with(|entries| entries.iter().map(|entry| entry.msg.clone()).collect());
+        assert_eq!(logged, ["cloning epsilon", "epsilon: cloned from origin", "1 cloned"]);
+
+        // nothing listed that is not here
+        _ = press(&mut app, KeyCode::Char('/'));
+        type_in(&mut app, "tools");
+        _ = press(&mut app, KeyCode::Enter);
+        assert_eq!(press(&mut app, KeyCode::Char('C')), Action::None);
+        assert_eq!(app.toast.get().unwrap().1, "every project listed is on this machine");
     }
 
     #[test]

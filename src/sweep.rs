@@ -15,10 +15,15 @@ is told as it happens ([Event]), to whoever shows it.
 A [sync](Sweeper::sync) is the same with a part before it that needs no
 remote: each project's branches are brought up to what was last fetched,
 and what they are then ahead by is what is pushed.
+
+A [clone](Sweeper::clone) is of projects that are not on this machine:
+each from the first of its URLs, and then its other remotes, which the
+clone only gave their names, are fetched.
 */
 
 use std::{
     collections::{BTreeMap, HashMap},
+    fmt::{self, Display as FmtDisplay, Formatter},
     path::Path,
     sync::{
         Mutex, OnceLock, PoisonError,
@@ -31,7 +36,8 @@ use strum::Display;
 
 use crate::{
     config::{Config, Project, Role},
-    fetch::{Fetched, Limits, Refspec, fetch, push},
+    fetch::{Fetched, Limits, Refspec, clone, fetch, push},
+    git::git,
     giturl::{RemoteUrl, Transport},
     net::{Endpoint, reach},
     par::par_map,
@@ -54,17 +60,31 @@ pub enum Op {
     Fetch,
     /// Push these branches.
     Push(Vec<Refspec>),
+    /// Clone the project from it, and give the clone these other remotes: name and URL.
+    Clone(Vec<(String, String)>),
 }
 
-/// Which of the two a job is, for whoever counts them.
+/// Which of them a job is, for whoever counts them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Display)]
 #[strum(serialize_all = "lowercase")]
 pub enum Kind {
     Fetch,
     Push,
+    Clone,
 }
 
-/// A remote to fetch, or to push to.
+/// Why a project is not cloned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unclonable {
+    /// Something is at its path.
+    Here,
+    /// The configuration does not want it on this machine.
+    Skipped,
+    /// The configuration does not say where from.
+    NoUrl,
+}
+
+/// A remote to fetch, to push to, or to clone from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Job<'a> {
     pub project: &'a Project,
@@ -172,7 +192,29 @@ impl Op {
         match self {
             Self::Fetch => Kind::Fetch,
             Self::Push(_) => Kind::Push,
+            Self::Clone(_) => Kind::Clone,
         }
+    }
+}
+
+impl FmtDisplay for Unclonable {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Here => "there is something at its path already",
+            Self::Skipped => "the configuration skips it on this machine",
+            Self::NoUrl => "the configuration has no url to clone it from",
+        })
+    }
+}
+
+/// The job that clones `project`: from the first of its URLs, the others the clone's other remotes.
+pub fn clone_of(project: &Project) -> Result<Job<'_>, Unclonable> {
+    let mut urls = project.urls.iter().map(|(name, url)| (name.clone(), url.clone()));
+    match urls.next() {
+        _ if project.skip => Err(Unclonable::Skipped),
+        _ if project.path.exists() => Err(Unclonable::Here),
+        None => Err(Unclonable::NoUrl),
+        Some((remote, url)) => Ok(Job { project, remote, url, op: Op::Clone(urls.collect()) }),
     }
 }
 
@@ -302,6 +344,27 @@ impl<'s> Sweeper<'s> {
         emit(Event::Finished);
     }
 
+    /**
+    Clone the `projects` that can be ([clone_of]), each from the first of
+    its URLs; then fetch the other remotes of those that were, so that
+    where their branches stand against them is known too.
+    */
+    pub fn clone<'a>(&self, config: &'a Config, projects: &[&'a Project], emit: &(dyn Fn(Event<'a>) + Sync)) {
+        let jobs: Vec<Job> = projects.iter().filter_map(|project| clone_of(project).ok()).collect();
+        let cloned: Vec<(&'a Project, String)> = jobs.iter().map(|job| (job.project, job.remote.clone())).collect();
+        self.routes(config, jobs, emit);
+
+        let mut others: Vec<Job> = Vec::new();
+        for (project, from) in cloned {
+            let report: Report = Report::of(config, project);
+            others.extend(fetches([&report], None).into_iter().filter(|job| job.remote != from));
+        }
+        if !others.is_empty() && !self.stopped() {
+            self.routes(config, others, emit);
+        }
+        emit(Event::Finished);
+    }
+
     /// The part of a project's sync that needs no remote; the pushes that are to follow it.
     fn settle<'a>(&self, config: &'a Config, project: &'a Project, want: &Want, emit: &(dyn Fn(Event<'a>) + Sync)) -> Vec<Job<'a>> {
         let mut report: Report = Report::of(config, project);
@@ -336,7 +399,7 @@ impl<'s> Sweeper<'s> {
     fn routes<'a>(&self, config: &'a Config, jobs: Vec<Job<'a>>, emit: &(dyn Fn(Event<'a>) + Sync)) {
         let mut run = Run { config, emit, repos: HashMap::new() };
         let mut routes: BTreeMap<Route, Vec<Job>> = BTreeMap::new();
-        let fetching: bool = jobs.iter().any(|job| job.op == Op::Fetch);
+        let fetching: bool = jobs.iter().any(|job| !matches!(job.op, Op::Push(_)));
         for job in jobs {
             run.tell(&job, JobState::Queued);
             run.repos.entry(&job.project.name).or_default();
@@ -439,7 +502,7 @@ impl<'s> Sweeper<'s> {
         }
     }
 
-    /// One remote fetched or pushed to, and its project read again.
+    /// One remote fetched, pushed to or cloned from, and its project read again.
     fn one<'a>(&self, run: &Run<'a, '_>, job: Job<'a>) {
         let project: &'a Project = job.project;
         let _repo = run.repos.get(project.name.as_str()).map(|repo| repo.lock().unwrap_or_else(PoisonError::into_inner));
@@ -451,15 +514,27 @@ impl<'s> Sweeper<'s> {
         let timeout: Duration = match job.op {
             Op::Fetch => settings.fetch_timeout,
             Op::Push(_) => settings.push_timeout,
+            Op::Clone(_) => settings.clone_timeout,
         };
         let limits = Limits { connect_timeout: settings.connect_timeout, timeout, agent: self.agent(), stop: Some(self.stop) };
         let ended: Fetched = match &job.op {
             Op::Fetch => fetch(&project.path, &job.remote, limits),
             Op::Push(specs) => push(&project.path, &job.remote, specs, limits),
+            Op::Clone(others) => {
+                let ended: Fetched = clone(&job.url, &job.remote, &project.path, limits);
+                if matches!(ended, Fetched::Done(_)) {
+                    for (name, url) in others {
+                        if let Err(e) = git(&project.path, &["remote", "add", name, url]) {
+                            (run.emit)(Event::Note(format!("{}: cloned, but without its remote {name}: {e:#}", project.name)));
+                        }
+                    }
+                }
+                ended
+            }
         };
         match ended {
             Fetched::Done(branches) => {
-                if job.op == Op::Fetch {
+                if !matches!(job.op, Op::Push(_)) {
                     self.state.record_fetch(&project.name, &job.remote, SystemTime::now());
                 }
                 run.tell(&job, JobState::Done(branches));
@@ -704,6 +779,42 @@ mod tests {
         assert_eq!(told, ["main: rebased onto origin/main", "push backup: main", "push origin: main", "finished"]);
         assert_eq!(rig.origin.rev("main"), rig.here.rev("main"));
         assert_eq!(rig.here.rev("main~1"), rig.there.rev("main"));
+    }
+
+    #[test]
+    fn a_project_that_is_not_here_is_cloned_with_all_its_remotes() {
+        let rig = Rig::new();
+        rig.here.work();
+        rig.here.git(&["push", "-q", "origin", "main"]);
+        let tmp = tempdir().unwrap();
+        let (origin, backup) = (rig.origin.path().display(), rig.backup.path().display());
+        let config = config_of(format!(
+            "[project.foo]\npath = \"{0}/src/foo\"\nurl = {{ origin = \"{origin}\", backup = \"{backup}\" }}\n\
+             [project.here]\npath = \"{0}\"\nurl = \"{origin}\"\n\
+             [project.nowhere]\npath = \"{0}/nowhere\"\n\
+             [project.unwanted]\npath = \"{0}/unwanted\"\nurl = \"{origin}\"\nskip = true\n",
+            tmp.path().display()
+        ));
+        let why = |name: &str| clone_of(config.project(name).unwrap()).err();
+        assert_eq!(
+            (why("foo"), why("here"), why("nowhere"), why("unwanted")),
+            (None, Some(Unclonable::Here), Some(Unclonable::NoUrl), Some(Unclonable::Skipped))
+        );
+
+        let state = State::open(Some(tmp.path().join("state.toml"))).unwrap();
+        let stop = AtomicBool::new(false);
+        let projects: Vec<&Project> = config.projects.iter().collect();
+        let told = told_by(|emit| Sweeper::new(&state, None, None, &stop).clone(&config, &projects, emit));
+        assert_eq!(told, ["clone origin: ", "fetch backup: main", "finished"]);
+
+        // as the other machine has it: on main, which follows origin, a commit ahead of the mirror
+        let report = Report::of(&config, config.project("foo").unwrap());
+        let head = report.head().expect("a branch checked out");
+        let standings: Vec<(&str, Role, Standing)> = head.against.iter().map(|a| (a.remote.as_str(), a.role, a.standing)).collect();
+        assert_eq!(standings, [("backup", Role::Mirror, Standing::Ahead(1)), ("origin", Role::Sync, Standing::InSync)]);
+        assert_eq!(git(&config.projects[0].path, &["rev-parse", "main"]).unwrap(), rig.here.rev("main"));
+        assert!(state.fetched("foo", "origin").is_some() && state.fetched("foo", "backup").is_some());
+        assert!(!tmp.path().join("nowhere").exists() && !tmp.path().join("unwanted").exists());
     }
 
     #[test]

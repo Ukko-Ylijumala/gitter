@@ -36,7 +36,7 @@ pub struct Which {
     #[arg(short, long)]
     pub all: bool,
 
-    /// Fetch, say what would be done, and do none of it.
+    /// Say what would be done (after a fetch, where that tells), and do none of it.
     #[arg(short = 'n', long)]
     pub dry_run: bool,
 }
@@ -105,6 +105,15 @@ pub enum Cmd {
         #[command(flatten)]
         which: Which,
     },
+
+    /// Clone the projects that are not on this machine, from the url the configuration has for each.
+    Clone {
+        #[command(flatten)]
+        which: Which,
+    },
+
+    /// Print the URLs of the remotes of the projects that are here, as tables for a file to include.
+    Urls,
 
     /// Find repositories and print them as projects for the configuration file.
     Scan {
