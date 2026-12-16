@@ -1,0 +1,23 @@
+# Rust section
+target/
+Cargo.lock
+.cargo
+
+# Profiling etc:
+*.log
+perf.data*
+heaptrack.*
+
+# a configuration lists someone's own projects and remotes: never commit one
+/config.toml
+/*.local.toml
+
+# misc development files:
+/tmp
+/dist
+*.bak
+*.old
+.worktrees/
+
+# Local LLM stuff
+.claude

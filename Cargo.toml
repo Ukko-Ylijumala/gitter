@@ -1,0 +1,46 @@
+[package]
+name = "gitter"
+version = "0.1.0"
+authors = ["Mikko Tanner"]
+description = "TUI for keeping many git projects in sync with each of their remotes"
+readme = "README.md"
+categories = ["command-line-utilities", "development-tools"]
+keywords = ["git", "sync", "tui"]
+publish = false
+edition = "2024"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4.5", features = ["cargo", "derive"] }
+# the projects and hosts of a configuration keep the order they were written in
+indexmap = { version = "2", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+strum = { version = "0.28", features = ["derive"] }
+# preserve_order: the merged layers' tables stay in file order, which is column order
+toml = { version = "1.1", features = ["preserve_order"] }
+
+# how a configuration file is read, and the layered merge
+[dependencies.miniappkit]
+git = "https://github.com/Ukko-Ylijumala/miniappkit-rs"
+version = "0.1.4"
+features = ["config-toml"]
+
+# the plain table of `gitter list`
+[dependencies.miniutils]
+git = "https://github.com/Ukko-Ylijumala/miniutils-rs"
+version = "0.3.8"
+default-features = false
+features = ["tabulator"]
+
+# durations in the settings: "6h", "90s"
+[dependencies.timesince]
+git = "https://github.com/Ukko-Ylijumala/timesince-rs"
+version = "0.3.6"
+default-features = false
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+opt-level = 3
+lto = true
