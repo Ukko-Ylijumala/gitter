@@ -71,6 +71,12 @@ pub struct Settings {
     /// How long a key unlocked here stays in the agent; zero for until it is removed.
     #[serde(deserialize_with = "duration")]
     pub key_lifetime: Duration,
+    /// How long a host gets to answer at all before it is taken for unreachable.
+    #[serde(deserialize_with = "duration")]
+    pub connect_timeout: Duration,
+    /// How long one fetch may take.
+    #[serde(deserialize_with = "duration")]
+    pub fetch_timeout: Duration,
 }
 
 /// A `[host.<label>]` table: a column, and the hosts whose remotes are in it.
@@ -180,6 +186,8 @@ impl Default for Settings {
             jobs_per_host: 4,
             on_diverged: OnDiverged::default(),
             key_lifetime: Duration::from_secs(3600),
+            connect_timeout: Duration::from_secs(5),
+            fetch_timeout: Duration::from_secs(120),
         }
     }
 }

@@ -5,27 +5,47 @@ use anyhow::{Context, Result, anyhow, bail};
 use clap::Parser;
 use gitter::{
     args::{Cli, Cmd},
+    askpass::{ASKPASS_ENV, carry},
     config::{Config, NewProject, Project, Role, append_project, render_project},
     git,
     inventory::{Checkout, Place},
-    paths::abbreviate_home,
+    paths::{RunDir, abbreviate_home, state_file},
     report::{DETACHED, NONE, Report, Survey, ago, committed},
     scan::{ScanOpts, scan},
+    ssh::Ask,
+    state::State,
     status::Branch,
+    sweep::{Event, HostState, Job, JobState, Sweeper, plan},
     tui,
 };
 use miniutils::simple_tabulate;
 use std::{
-    io::{IsTerminal, stdout},
+    env,
+    io::{IsTerminal, stdin, stdout},
     path::{Path, PathBuf},
     process::ExitCode,
+    sync::{Mutex, PoisonError, atomic::AtomicBool},
     time::SystemTime,
 };
 
 /// The exit status of `status --check` when something needs attention.
 const EXIT_ATTENTION: u8 = 2;
+/// The exit status when nothing failed, but not all was done: a host was offline or locked.
+const EXIT_PARTIAL: u8 = 3;
+
+/// How a `fetch` went, in numbers.
+#[derive(Debug, Default)]
+struct Tally {
+    fetched: usize,
+    failed: usize,
+    skipped: usize,
+}
 
 fn main() -> ExitCode {
+    // run by ssh to ask something: only the messenger of the run that started it
+    if let Some(socket) = env::var_os(ASKPASS_ENV) {
+        return carry(&socket, env::args_os().nth(1));
+    }
     let cli = Cli::parse();
     match run(cli) {
         Ok(code) => code,
@@ -42,8 +62,9 @@ fn run(cli: Cli) -> Result<ExitCode> {
         // a pipe or a file gets the table: there is no terminal to draw on
         None if !stdout().is_terminal() => print_status(&config, false, false, false),
         None if no_projects(&config) => Ok(ExitCode::SUCCESS),
-        None => tui::run(&config).map(|()| ExitCode::SUCCESS),
+        None => tui::run(&config, cli.no_prompt).map(|()| ExitCode::SUCCESS),
         Some(Cmd::Status { all, branches, check }) => print_status(&config, all, branches, check),
+        Some(Cmd::Fetch { projects, all }) => fetch(&config, &projects, all, cli.no_prompt),
         Some(Cmd::List { all }) => list(&config, all).map(|()| ExitCode::SUCCESS),
         Some(Cmd::Scan { roots, owner, author, depth }) => {
             print_scan(&config, &roots, &ScanOpts { depth, owners: owner, authors: author }).map(|()| ExitCode::SUCCESS)
@@ -183,6 +204,83 @@ fn branch_row(report: &Report, branch: &Branch, places: &[Place], now: SystemTim
     row.extend(places.iter().map(|place| report.cell(Some(branch), place)));
     row.extend([String::new(), ago(committed(branch), now)]);
     row
+}
+
+/* ===== fetch =============================================================== */
+
+/**
+`gitter fetch`: every remote of the projects fetched, a line each as it
+ends. A host that is not there, or that nobody may be asked a passphrase
+for, is said once, and its remotes passed over.
+*/
+fn fetch(config: &Config, names: &[String], all: bool, no_prompt: bool) -> Result<ExitCode> {
+    if no_projects(config) {
+        return Ok(ExitCode::SUCCESS);
+    }
+    if let Some(unknown) = names.iter().find(|name| config.project(name).is_none()) {
+        bail!("no project {unknown:?} in {}", config.file.display());
+    }
+    let survey = Survey::take(config, true);
+    let wanted = |report: &&Report| match names.is_empty() {
+        true => !report.project().skip && (all || !report.project().hidden),
+        false => names.contains(&report.project().name),
+    };
+    let jobs: Vec<Job> = plan(survey.reports.iter().filter(wanted), None);
+    if jobs.is_empty() {
+        println!("nothing to fetch");
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    // ssh asks on the terminal, if there is one and it may
+    let ask: Option<Ask> = (!no_prompt && stdin().is_terminal()).then_some(Ask::Terminal);
+    let run_dir: Option<RunDir> = ask.and_then(|_| RunDir::create().ok());
+    let state: State = State::open(state_file()).unwrap_or_else(|e| {
+        eprintln!("warning: {e:#}");
+        State::default()
+    });
+    let stop = AtomicBool::new(false);
+    let tally: Mutex<Tally> = Mutex::new(Tally::default());
+    let sweeper = Sweeper::new(config, &state, ask, run_dir.as_ref().map(RunDir::path), &stop);
+    sweeper.run(jobs, &|event| {
+        let mut tally = tally.lock().unwrap_or_else(PoisonError::into_inner);
+        match event {
+            Event::Host { host, state: HostState::Offline(why) } => println!("{host}: offline ({why}){}", host_note(config, &host)),
+            Event::Host { host, state: HostState::Locked(why) } => println!("{host}: locked ({why})"),
+            Event::Host { host, state: HostState::Asking } => println!("{host}: asking for what ssh needs"),
+            Event::Job { project, remote, state: JobState::Done(brought) } => {
+                tally.fetched += 1;
+                match brought.is_empty() {
+                    true => println!("{project}/{remote}: nothing new"),
+                    false => println!("{project}/{remote}: {brought}"),
+                }
+            }
+            Event::Job { project, remote, state: JobState::Failed(why) } => {
+                tally.failed += 1;
+                println!("{project}/{remote}: FAILED: {why}");
+            }
+            Event::Job { state: JobState::Skipped(_), .. } => tally.skipped += 1,
+            Event::Note(note) => eprintln!("warning: {note}"),
+            Event::Host { .. } | Event::Job { .. } | Event::Read(_) | Event::Finished => {}
+        }
+    });
+
+    let Tally { fetched, failed, skipped } = tally.into_inner().unwrap_or_else(PoisonError::into_inner);
+    print!("\n{fetched} fetched, {failed} failed");
+    match skipped {
+        0 => println!(),
+        _ => println!(", {skipped} passed over (their hosts offline or locked)"),
+    }
+    Ok(match (failed, skipped) {
+        (0, 0) => ExitCode::SUCCESS,
+        (0, _) => ExitCode::from(EXIT_PARTIAL),
+        _ => ExitCode::FAILURE,
+    })
+}
+
+/// The word the configuration has for when `host` cannot be reached, as it is said after the reason.
+fn host_note(config: &Config, host: &str) -> String {
+    let note: Option<&String> = config.label_of(host).and_then(|label| config.hosts.get(label)).and_then(|host| host.note.as_ref());
+    note.map_or_else(String::new, |note| format!(": {note}"))
 }
 
 /* ===== scan ================================================================ */

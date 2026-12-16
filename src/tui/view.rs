@@ -6,7 +6,9 @@ The main view drawn: the table of projects with a column a host, the pane
 of the project the cursor is on, the filter and the status line.
 */
 
-use minitui::{Column, GridTable, HelpPopup, KeyHints, StatusBar, TableRow, pill};
+use minitui::{
+    Column, GridTable, HelpPopup, InputDialog, KeyHints, LogView, Stamp, StatusBar, TableRow, pill, timesince::UtcOffset,
+};
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Rect},
@@ -23,6 +25,7 @@ use crate::{
     paths::abbreviate_home,
     report::{NONE, Report, against, age, ago, committed},
     status::{Against, Branch, Standing, Status},
+    sweep::{HostState, JobState, Skip},
 };
 
 /* ===== consts ============================================================== */
@@ -35,6 +38,16 @@ const DETAIL_MIN_W: u16 = 44;
 /// The pane's height below the table, and the least height that has room for both.
 const DETAIL_H: u16 = 12;
 const STACK_MIN_H: u16 = 2 * DETAIL_H;
+/// The height of the log's pane, and the least height of what is above it.
+const LOG_H: u16 = 9;
+const LOG_MIN_ABOVE: u16 = 8;
+/// After a host's name at the head of its column, when it was not reached and when it lets nobody in.
+static OFFLINE_MARK: &str = " ⊘";
+static LOCKED_MARK: &str = " ✗";
+/// Before a remote's standing while its fetch waits, runs, and when it failed.
+static QUEUED_MARK: &str = "· ";
+static RUNNING_MARK: &str = "⟳ ";
+static FAILED_MARK: &str = "✗ ";
 /// After a mirror's standing: it is pushed to, and nothing is waited from it.
 static MIRROR_MARK: &str = " m";
 /// Before a remote's URL, on the line under its name.
@@ -57,7 +70,10 @@ static HINTS: &[(&str, &str)] = &[
     ("?", "help"),
     ("q", "quit"),
     ("/", "filter"),
+    ("f", "fetch"),
+    ("F", "fetch all"),
     ("s", "sort"),
+    ("L", "log"),
     ("!", "attention"),
     ("g", "groups"),
     ("a", "hidden"),
@@ -83,6 +99,11 @@ static HELP: &str = "\
  a               hidden and skipped projects too
  d  Enter        the project's pane
  r               look at the repositories again
+ f               fetch the project's remotes; on a host's column
+                   only its remote there
+ F               fetch every remote of every project listed
+ X               call the fetch under way off
+ L               the log; PgUp PgDn move it while it is open
  ?  F1           this help
  q  Ctrl-C       quit
 
@@ -92,8 +113,13 @@ static HELP: &str = "\
  ↑n↓m            both: diverged
  absent          the remote has no such branch
  m               a mirror: pushed to, never merged from
+ faint           as of a fetch older than the configuration allows
+ · ⟳ ✗           the remote's fetch waits, runs, failed
+ ⊘ ✗ on a host   it was not reached; it lets nobody in
 
- All of it as of the last fetch: nothing here asks a remote.";
+ All of it as of the last fetch of each remote. A host is asked
+ once whether it is there before any of its remotes is; ssh asks
+ for a key's passphrase once, and the key stays in the agent.";
 
 /* ===== the frame =========================================================== */
 
@@ -105,6 +131,15 @@ pub fn draw(frame: &mut Frame, app: &mut App, now: SystemTime) {
             .areas(frame.area());
 
     frame.render_widget(header(app), top);
+    let body: Rect = match app.log_open && body.height >= LOG_H + LOG_MIN_ABOVE {
+        true => {
+            let [body, log] = Layout::vertical([Constraint::Fill(1), Constraint::Length(LOG_H)]).areas(body);
+            let view = LogView::new(&app.log).stamp(Stamp::Time).offset(UtcOffset::local()).block(Block::bordered().title(" log "));
+            frame.render_stateful_widget(view, log, &mut app.log_scroll);
+            body
+        }
+        false => body,
+    };
     body_panes(frame, app, body, now);
     if filter_rows > 0 {
         let (listed, all, _) = app.counts();
@@ -114,6 +149,13 @@ pub fn draw(frame: &mut Frame, app: &mut App, now: SystemTime) {
 
     if let Some(scroll) = &mut app.help {
         frame.render_stateful_widget(HelpPopup::new(HELP).style(Color::Cyan), frame.area(), scroll);
+    }
+    if let Some(asked) = &app.asked {
+        let title: &str = if asked.question.secret { "ssh asks, and what is typed is not shown" } else { "ssh asks" };
+        let again: Option<&str> = app.asked_again.then_some("that was not it: ssh asks again");
+        let dialog =
+            InputDialog::new(title, asked.question.prompt.as_str(), &app.answer).error(again).hint("Enter answers, Esc declines");
+        frame.render_widget(dialog, frame.area());
     }
 }
 
@@ -137,10 +179,11 @@ fn header(app: &App) -> Line<'static> {
 
 /// The bottom line: the last word, the keys, how old what is shown is.
 fn status_bar<'a>(app: &'a App, now: SystemTime) -> StatusBar<'a> {
-    let left: Line = match (app.toast.line(), app.reading) {
-        (Some(line), _) => line,
-        (None, true) => Line::from(pill("reading", BUSY)),
-        (None, false) => Line::default(),
+    let left: Line = match (app.sweeping, app.toast.line(), app.reading) {
+        (true, _, _) => Line::from(pill(format!("fetching {}/{}", app.tally.ended(), app.tally.jobs), BUSY)),
+        (false, Some(line), _) => line,
+        (false, None, true) => Line::from(pill("reading", BUSY)),
+        (false, None, false) => Line::default(),
     };
     let right: Line = Line::from(Span::styled(format!("read {} ", ago(app.survey.taken, now)), DIM));
     StatusBar::new().left(left).hints(KeyHints::new(HINTS)).right(right)
@@ -149,7 +192,8 @@ fn status_bar<'a>(app: &'a App, now: SystemTime) -> StatusBar<'a> {
 /* ===== the table and the pane ============================================== */
 
 fn body_panes(frame: &mut Frame, app: &mut App, body: Rect, now: SystemTime) {
-    let columns: Vec<Column> = columns(&app.survey.places);
+    let titles: Vec<String> = app.survey.places.iter().map(|place| place_title(app, place)).collect();
+    let columns: Vec<Column> = columns(&titles);
     let rows: Vec<TableRow<'static>> = app.rows.iter().map(|row| table_row(app, row, now)).collect();
     let block = Block::bordered().title(" projects ");
     let want: u16 = GridTable::new(&columns, rows.clone()).gap(GAP).block(block.clone()).measure(&mut app.grid);
@@ -188,7 +232,7 @@ fn body_panes(frame: &mut Frame, app: &mut App, body: Rect, now: SystemTime) {
             _ => None,
         };
         let title: String = format!(" {} ", report.project().name);
-        let text: Text = detail(report, place, app.config.settings.stale_after, now);
+        let text: Text = detail(app, report, place, now);
         frame.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }).block(Block::bordered().title(title)), pane);
     }
 }
@@ -213,9 +257,9 @@ fn table_row(app: &App, row: &Row, now: SystemTime) -> TableRow<'static> {
         },
     );
     let mut cells: Vec<Line> = vec![Line::from(project.name.clone()), Line::from(report.branch_label()), Line::from(local)];
-    cells.extend(app.survey.places.iter().map(|place| place_cell(report, head, place)));
-    cells.push(match status {
-        Some(status) => fetched_span(status, app.config.settings.stale_after, now).into(),
+    cells.extend(app.survey.places.iter().map(|place| place_cell(app, report, head, place, now)));
+    cells.push(match app.oldest_fetch(report).filter(|_| status.is_some()) {
+        Some(when) => fetched_span(when, app.config.settings.stale_after, now).into(),
         None => Line::styled(NONE, DIM),
     });
     cells.push(match head {
@@ -227,24 +271,48 @@ fn table_row(app: &App, row: &Row, now: SystemTime) -> TableRow<'static> {
     TableRow::new(cells).style(if dim { DIM } else { Style::new() })
 }
 
-/// When the project was last fetched, marked when what is shown is old.
-fn fetched_span(status: &Status, stale_after: Duration, now: SystemTime) -> Span<'static> {
-    match status.fetched {
-        Some(when) if age(when, now) > stale_after => Span::styled(ago(when, now), WARN),
-        Some(when) => Span::raw(ago(when, now)),
-        None => Span::styled("never", WARN),
+/// The head of a host's column: its name, marked when the last fetch did not get through to it.
+fn place_title(app: &App, place: &Place) -> String {
+    let mark: &str = match app.place_state(place) {
+        Some(HostState::Offline(_)) => OFFLINE_MARK,
+        Some(HostState::Locked(_)) => LOCKED_MARK,
+        _ => "",
+    };
+    format!("{}{mark}", place.label())
+}
+
+/// Whether a fetch at `when` (never, if none) is older than what is shown may be.
+fn is_stale(when: Option<SystemTime>, stale_after: Duration, now: SystemTime) -> bool {
+    when.is_none_or(|when| age(when, now) > stale_after)
+}
+
+/// When something was last fetched, marked when what is shown of it is old.
+fn fetched_span(when: Option<SystemTime>, stale_after: Duration, now: SystemTime) -> Span<'static> {
+    let text: String = when.map_or_else(|| "never".to_string(), |when| ago(when, now));
+    Span::styled(text, if is_stale(when, stale_after, now) { WARN } else { Style::new() })
+}
+
+/// Where the fetch of a remote is, before its standing; nothing once it is done.
+fn job_span(job: Option<&JobState>) -> Option<Span<'static>> {
+    match job? {
+        JobState::Queued => Some(Span::styled(QUEUED_MARK, DIM)),
+        JobState::Running => Some(Span::styled(RUNNING_MARK, AHEAD)),
+        JobState::Failed(_) => Some(Span::styled(FAILED_MARK, BAD)),
+        JobState::Done(_) | JobState::Skipped(_) => None,
     }
 }
 
 /// Where the branch checked out stands against the project's remotes in `place`.
-fn place_cell(report: &Report, head: Option<&Branch>, place: &Place) -> Line<'static> {
+fn place_cell(app: &App, report: &Report, head: Option<&Branch>, place: &Place, now: SystemTime) -> Line<'static> {
     let mut spans: Vec<Span> = Vec::new();
     for remote in report.remotes_in(place) {
         if !spans.is_empty() {
             spans.push(Span::raw(", "));
         }
+        spans.extend(job_span(app.job(report, &remote.name)));
+        let stale: bool = is_stale(app.fetched_of(report, &remote.name), app.config.settings.stale_after, now);
         match head.map(|head| against(head, &remote.name)) {
-            Some(Some(against)) => spans.extend(standing_spans(against)),
+            Some(Some(against)) => spans.extend(standing_spans(against, stale)),
             Some(None) => spans.push(Span::styled(Role::Ignore.to_string(), DIM)),
             // no branch to compare: the remote is there all the same
             None => spans.push(Span::styled(remote.name.clone(), DIM)),
@@ -253,8 +321,8 @@ fn place_cell(report: &Report, head: Option<&Branch>, place: &Place) -> Line<'st
     if spans.is_empty() { Line::styled(NONE, DIM) } else { Line::from(spans) }
 }
 
-/// A standing in its colour; a mirror's fainter, and marked.
-fn standing_spans(against: &Against) -> Vec<Span<'static>> {
+/// A standing in its colour, faint when it is as of an old fetch; a mirror's marked.
+fn standing_spans(against: &Against, stale: bool) -> Vec<Span<'static>> {
     let style: Style = match against.standing {
         Standing::InSync => GOOD,
         Standing::Ahead(_) => AHEAD,
@@ -262,13 +330,12 @@ fn standing_spans(against: &Against) -> Vec<Span<'static>> {
         Standing::Diverged { .. } => BAD.add_modifier(Modifier::BOLD),
         Standing::Absent => ABSENT,
     };
-    match against.role {
-        Role::Mirror => vec![
-            Span::styled(against.standing.to_string(), style.add_modifier(Modifier::DIM)),
-            Span::styled(MIRROR_MARK, DIM),
-        ],
-        _ => vec![Span::styled(against.standing.to_string(), style)],
+    let style: Style = if stale { style.add_modifier(Modifier::DIM) } else { style };
+    let mut spans: Vec<Span> = vec![Span::styled(against.standing.to_string(), style)];
+    if against.role == Role::Mirror {
+        spans.push(Span::styled(MIRROR_MARK, DIM));
     }
+    spans
 }
 
 /* ===== the pane ============================================================ */
@@ -286,8 +353,9 @@ fn labelled(label: &'static str, spans: impl IntoIterator<Item = Span<'static>>)
 }
 
 /// All there is to say of the project of `report`; the remotes in `place` marked.
-fn detail(report: &Report, place: Option<&Place>, stale_after: Duration, now: SystemTime) -> Text<'static> {
+fn detail(app: &App, report: &Report, place: Option<&Place>, now: SystemTime) -> Text<'static> {
     let project = report.project();
+    let stale_after: Duration = app.config.settings.stale_after;
     let mut lines: Vec<Line> = vec![labelled("path", [Span::raw(abbreviate_home(&project.path))])];
     if let Some(group) = &project.group {
         lines.push(labelled("group", [Span::raw(group.clone())]));
@@ -327,7 +395,6 @@ fn detail(report: &Report, place: Option<&Place>, stale_after: Duration, now: Sy
         if let Some(head) = status.head() {
             lines.push(labelled("commit", [Span::raw(ago(committed(head), now))]));
         }
-        lines.push(labelled("fetched", [fetched_span(status, stale_after, now)]));
     }
 
     let remotes: &[RemoteInfo] = report.item.checkout.remotes();
@@ -342,6 +409,20 @@ fn detail(report: &Report, place: Option<&Place>, stale_after: Duration, now: Sy
             let name: String = format!("{:<name_w$}  {:<place_w$}  {}", remote.name, remote.place.label(), remote.role);
             lines.push(Line::from(vec![lead, Span::styled(name, if marked { BOLD } else { Style::new() })]));
             lines.push(Line::from(vec![Span::raw(URL_INDENT), Span::styled(remote.url.clone(), DIM)]));
+            let mut fetched: Vec<Span> = vec![
+                Span::raw(URL_INDENT),
+                Span::styled("fetched ", LABEL),
+                fetched_span(app.fetched_of(report, &remote.name), stale_after, now),
+            ];
+            match app.job(report, &remote.name) {
+                Some(JobState::Failed(why)) => fetched.push(Span::styled(format!("  failed: {why}"), BAD)),
+                Some(JobState::Skipped(Skip::Stopped)) => {}
+                Some(JobState::Skipped(skip)) => fetched.push(Span::styled(format!("  passed over: its host is {skip}"), WARN)),
+                Some(JobState::Queued) => fetched.push(Span::styled("  waiting", DIM)),
+                Some(JobState::Running) => fetched.push(Span::styled("  fetching", AHEAD)),
+                Some(JobState::Done(_)) | None => {}
+            }
+            lines.push(Line::from(fetched));
         }
     }
 
@@ -358,7 +439,8 @@ fn detail(report: &Report, place: Option<&Place>, stale_after: Duration, now: Sy
             ];
             for against in &branch.against {
                 line.push(Span::styled(format!("  {} ", against.remote), LABEL));
-                line.extend(standing_spans(against));
+                let stale: bool = is_stale(app.fetched_of(report, &against.remote), stale_after, now);
+                line.extend(standing_spans(against, stale));
             }
             lines.push(Line::from(line));
         }
@@ -376,7 +458,15 @@ fn detail(report: &Report, place: Option<&Place>, stale_after: Duration, now: Sy
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tui::fake;
+    use crate::{
+        askpass::Question,
+        state::State,
+        sweep::Event,
+        tui::{
+            app::{Action, Asked},
+            fake,
+        },
+    };
     use crossterm::event::{KeyCode, KeyEvent};
     use minitui::buffer_rows;
     use ratatui::{Terminal, backend::TestBackend};
@@ -400,7 +490,8 @@ mod tests {
     #[test]
     fn the_table_and_the_pane_beside_it() {
         let config = fake::config();
-        let mut app = App::new(&config, fake::survey(&config));
+        let state = State::default();
+        let mut app = App::new(&config, fake::survey(&config), &state);
         let screen = render(&mut app, 130, 20);
         assert_eq!(screen[0].trim_end(), " gitter  4 projects · 2 need attention · 1 hidden");
         let table: Vec<&str> = screen[2..9].iter().map(|line| line.split("││").next().unwrap().trim_end()).collect();
@@ -429,7 +520,8 @@ mod tests {
     #[test]
     fn the_pane_goes_below_a_narrow_table_and_away_when_there_is_no_room() {
         let config = fake::config();
-        let mut app = App::new(&config, fake::survey(&config));
+        let state = State::default();
+        let mut app = App::new(&config, fake::survey(&config), &state);
         let narrow = render(&mut app, 70, 30);
         assert!(narrow[1].starts_with("┌ projects ") && narrow[1].trim_end().ends_with('┐'));
         let pane: usize = narrow.iter().position(|line| line.starts_with("┌ gamma ")).expect("the pane");
@@ -446,7 +538,8 @@ mod tests {
     #[test]
     fn the_host_the_cursor_is_on_is_marked_in_the_pane() {
         let config = fake::config();
-        let mut app = App::new(&config, fake::survey(&config));
+        let state = State::default();
+        let mut app = App::new(&config, fake::survey(&config), &state);
         press(&mut app, KeyCode::Down);
         for _ in 0..5 {
             press(&mut app, KeyCode::Right);
@@ -460,7 +553,8 @@ mod tests {
     #[test]
     fn the_filter_has_a_line_of_its_own_and_says_how_many_it_leaves() {
         let config = fake::config();
-        let mut app = App::new(&config, fake::survey(&config));
+        let state = State::default();
+        let mut app = App::new(&config, fake::survey(&config), &state);
         press(&mut app, KeyCode::Char('/'));
         for c in "is:dirty".chars() {
             press(&mut app, KeyCode::Char(c));
@@ -478,9 +572,62 @@ mod tests {
     }
 
     #[test]
+    fn a_fetch_shows_in_the_cells_the_heads_of_the_columns_and_the_log() {
+        let config = fake::config();
+        let state = State::default();
+        let mut app = App::new(&config, fake::survey(&config), &state);
+        let job = |project: &'static str, remote: &str, state: JobState| Event::Job { project, remote: remote.to_string(), state };
+        let jobs = match app.key(KeyEvent::from(KeyCode::Char('F'))) {
+            Action::Fetch(jobs) => jobs,
+            other => panic!("no fetch: {other:?}"),
+        };
+        app.begin_sweep(&jobs);
+        app.sweep_event(Event::Host { host: "git.example.org".to_string(), state: HostState::Offline("no answer".to_string()) });
+        app.sweep_event(job("alpha", "origin", JobState::Running));
+        app.sweep_event(job("alpha", "backup", JobState::Queued));
+        app.sweep_event(job("beta", "origin", JobState::Failed("bad object".to_string())));
+        app.sweep_event(job("gamma", "origin", JobState::Skipped(Skip::Offline)));
+        press(&mut app, KeyCode::Char('L'));
+        press(&mut app, KeyCode::End);
+
+        let screen = render(&mut app, 150, 34);
+        assert!(line_with(&screen, "│project").contains("forge    work ⊘ "), "{}", line_with(&screen, "│project"));
+        let alpha: &str = line_with(&screen, "│alpha");
+        assert!(alpha.contains("⟳ ok") && alpha.contains("· ↑3 m"), "{alpha}");
+        assert!(line_with(&screen, "│beta").contains("✗ ↑1"));
+        assert!(line_with(&screen, "│gamma").contains("↓4"));
+        assert!(screen[33].starts_with(" fetching 2/4 "), "{}", screen[33]);
+        assert!(line_with(&screen, "┌ log").starts_with("┌ log "));
+        assert!(line_with(&screen, "bad object").contains("ERROR: beta/origin: bad object"));
+        // the pane of the cursor's project says why its remote was not asked
+        assert!(screen[1].contains("┌ epsilon ─"));
+        press(&mut app, KeyCode::Home);
+        let screen = render(&mut app, 150, 34);
+        assert!(line_with(&screen, "passed over").contains("passed over: its host is offline"));
+    }
+
+    #[test]
+    fn what_ssh_asks_is_drawn_over_it_all_and_the_answer_not_shown() {
+        let config = fake::config();
+        let state = State::default();
+        let mut app = App::new(&config, fake::survey(&config), &state);
+        let (reply, _answer) = std::sync::mpsc::channel();
+        let question = Question { prompt: "Enter passphrase for key 'k':".to_string(), secret: true, notice: false };
+        app.ask(Asked { question, reply });
+        for c in "hunter2".chars() {
+            press(&mut app, KeyCode::Char(c));
+        }
+        let screen = render(&mut app, 130, 20);
+        assert!(line_with(&screen, "ssh asks").contains("┌ ssh asks, and what is typed is not shown "));
+        assert!(line_with(&screen, "Enter passphrase").contains("│ Enter passphrase for key 'k':"));
+        assert!(!screen.iter().any(|line| line.contains("hunter2")), "{screen:#?}");
+    }
+
+    #[test]
     fn the_help_is_drawn_over_it_all() {
         let config = fake::config();
-        let mut app = App::new(&config, fake::survey(&config));
+        let state = State::default();
+        let mut app = App::new(&config, fake::survey(&config), &state);
         press(&mut app, KeyCode::Char('?'));
         let screen = render(&mut app, 130, 40);
         assert!(line_with(&screen, "keys").contains("┌ keys "));

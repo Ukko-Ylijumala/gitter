@@ -6,8 +6,22 @@ A remote's URL taken apart: the host it is on, which decides its column,
 and the path there, whose start says whose repository it is.
 */
 
+use strum::{Display, EnumString};
+
 /// The suffix a repository's path may carry.
 const GIT_SUFFIX: &str = ".git";
+
+/// How a remote is reached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Display, EnumString)]
+#[strum(serialize_all = "lowercase", ascii_case_insensitive)]
+pub enum Transport {
+    Ssh,
+    Https,
+    Http,
+    Git,
+    /// A path on this machine.
+    Local,
+}
 
 /// What a remote's URL says: where, and what there.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -16,6 +30,24 @@ pub struct RemoteUrl {
     pub host: Option<String>,
     /// The path on the host, without the slashes around it or a closing `.git`.
     pub path: String,
+    pub transport: Transport,
+    /// The user named before the host, if one is.
+    pub user: Option<String>,
+    /// The port named after the host, if one is.
+    pub port: Option<u16>,
+}
+
+impl Transport {
+    /// The port it is on where a URL names none; none for a path.
+    pub fn default_port(self) -> Option<u16> {
+        match self {
+            Self::Ssh => Some(22),
+            Self::Https => Some(443),
+            Self::Http => Some(80),
+            Self::Git => Some(9418),
+            Self::Local => None,
+        }
+    }
 }
 
 impl RemoteUrl {
@@ -31,7 +63,9 @@ impl RemoteUrl {
                 return Self::local(rest);
             }
             let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
-            return Self { host: Some(host_of(authority)), path: clean_path(path) };
+            // a scheme nobody knows (`git+ssh`, a remote helper's) is most likely carried by ssh
+            let transport: Transport = scheme.parse().unwrap_or(Transport::Ssh);
+            return Self::remote(authority, path, transport);
         }
         /*
         scp-like: a colon before the first slash. A single letter before it
@@ -41,13 +75,40 @@ impl RemoteUrl {
             && !before.contains('/')
             && before.len() > 1
         {
-            return Self { host: Some(host_of(before)), path: clean_path(path) };
+            return Self::remote(before, path, Transport::Ssh);
         }
         Self::local(url)
     }
 
     fn local(path: &str) -> Self {
-        Self { host: None, path: clean_path(path) }
+        Self { host: None, path: clean_path(path), transport: Transport::Local, user: None, port: None }
+    }
+
+    /// What is at `path` on the host of `[user[:password]@]host[:port]`.
+    fn remote(authority: &str, path: &str, transport: Transport) -> Self {
+        let (user, host): (Option<&str>, &str) = match authority.rsplit_once('@') {
+            Some((user, host)) => (Some(user.split_once(':').map_or(user, |(name, _)| name)), host),
+            None => (None, authority),
+        };
+        let (host, port): (&str, Option<u16>) = match host.strip_prefix('[').and_then(|rest| rest.split_once(']')) {
+            Some((address, port)) => (address, port.strip_prefix(':').and_then(|port| port.parse().ok())),
+            None => match host.rsplit_once(':') {
+                Some((name, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => (name, port.parse().ok()),
+                _ => (host, None),
+            },
+        };
+        Self {
+            host: Some(host.to_ascii_lowercase()),
+            path: clean_path(path),
+            transport,
+            user: user.filter(|user| !user.is_empty()).map(str::to_string),
+            port,
+        }
+    }
+
+    /// The port the remote is reached on: the one named, or the transport's own.
+    pub fn port(&self) -> Option<u16> {
+        self.port.or(self.transport.default_port())
     }
 
     /// The repository's name: the last segment of the path.
@@ -81,19 +142,6 @@ fn within(path: &str, prefix: &str) -> bool {
     !prefix.is_empty() && path.strip_prefix(&prefix).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
-/// The host of `[user@]host[:port]`, in lower case; an IPv6 address without its brackets.
-fn host_of(authority: &str) -> String {
-    let host: &str = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
-    let host: &str = match host.strip_prefix('[').and_then(|rest| rest.split_once(']')) {
-        Some((address, _)) => address,
-        None => match host.rsplit_once(':') {
-            Some((name, port)) if port.bytes().all(|b| b.is_ascii_digit()) => name,
-            _ => host,
-        },
-    };
-    host.to_ascii_lowercase()
-}
-
 fn clean_path(path: &str) -> String {
     let path: &str = path.trim_matches('/');
     path.strip_suffix(GIT_SUFFIX).unwrap_or(path).to_string()
@@ -123,6 +171,26 @@ mod tests {
         assert_eq!(parsed("ssh://git@example.com:2222/team/sub/foo.git"), at("example.com", "team/sub/foo"));
         assert_eq!(parsed("git://example.com/foo.git"), at("example.com", "foo"));
         assert_eq!(parsed("ssh://git@[2001:db8::1]:22/alice/foo"), at("2001:db8::1", "alice/foo"));
+    }
+
+    #[test]
+    fn how_it_is_reached() {
+        let how = |url: &str| {
+            let url = RemoteUrl::parse(url);
+            (url.transport, url.user.clone(), url.port())
+        };
+        let user = |name: &str| Some(name.to_string());
+        assert_eq!(how("git@example.com:alice/foo.git"), (Transport::Ssh, user("git"), Some(22)));
+        assert_eq!(how("example.com:alice/foo"), (Transport::Ssh, None, Some(22)));
+        assert_eq!(how("ssh://git@example.com:2222/foo"), (Transport::Ssh, user("git"), Some(2222)));
+        assert_eq!(how("ssh://git@[2001:db8::1]:2200/foo"), (Transport::Ssh, user("git"), Some(2200)));
+        assert_eq!(how("SSH://[2001:db8::1]/foo"), (Transport::Ssh, None, Some(22)));
+        assert_eq!(how("https://alice:secret@example.com:8443/foo"), (Transport::Https, user("alice"), Some(8443)));
+        assert_eq!(how("http://example.com/foo"), (Transport::Http, None, Some(80)));
+        assert_eq!(how("git://example.com/foo"), (Transport::Git, None, Some(9418)));
+        assert_eq!(how("git+ssh://git@example.com/foo"), (Transport::Ssh, user("git"), Some(22)));
+        assert_eq!(how("/srv/git/foo.git"), (Transport::Local, None, None));
+        assert_eq!(how("file:///srv/git/foo.git"), (Transport::Local, None, None));
     }
 
     #[test]

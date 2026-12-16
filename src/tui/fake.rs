@@ -99,11 +99,13 @@ fn branch(name: &str, head: bool, days: u64, against: &[(&RemoteInfo, Standing)]
 }
 
 fn ready<'a>(config: &'a Config, name: &str, remotes: Vec<RemoteInfo>, branches: Vec<Branch>, local: Local) -> Report<'a> {
+    // an hour ago, from every remote
+    let fetched_from: Vec<String> = remotes.iter().map(|remote| remote.name.clone()).collect();
     let checkout = Checkout::Ready { branch: branches.first().map(|branch| branch.name.clone()), remotes };
     let fetched: Option<SystemTime> = Some(now() - Duration::from_secs(HOUR));
     Report {
         item: Item { project: config.project(name).unwrap(), checkout, warnings: Vec::new() },
-        status: Some(Ok(Status { branches, local, fetched })),
+        status: Some(Ok(Status { branches, local, fetched, fetched_from })),
     }
 }
 

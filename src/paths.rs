@@ -4,13 +4,18 @@
 /*!
 Paths as a configuration writes them: `~/src/foo` for a path under the
 home directory, so one file serves machines whose home directories differ.
-Also where the configuration file itself is.
+Also where the app's own files are: the configuration, what it remembers
+between runs, and the sockets of a run.
 */
 
 use anyhow::{Result, anyhow, bail};
 use std::{
     env,
+    fs::{self, DirBuilder},
+    io,
+    os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
+    process,
 };
 
 /// The directory of the app's files under the configuration home.
@@ -19,6 +24,39 @@ const APP_DIR: &str = "gitter";
 const CONFIG_FILE: &str = "config.toml";
 /// The configuration home under the home directory, without `XDG_CONFIG_HOME`.
 const CONFIG_HOME: &str = ".config";
+
+/// What the app remembers between runs, and the state home it is under without `XDG_STATE_HOME`.
+const STATE_FILE: &str = "state.toml";
+const STATE_HOME: &str = ".local/state";
+/// Only the user may look into the directory of a run's sockets.
+const PRIVATE: u32 = 0o700;
+
+/// A directory for the sockets of this run, the user's alone; it goes when this does.
+#[derive(Debug)]
+pub struct RunDir(PathBuf);
+
+impl RunDir {
+    /// Made under `XDG_RUNTIME_DIR` where there is one, else where temporary files go.
+    pub fn create() -> io::Result<Self> {
+        let base: PathBuf =
+            env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|dir| dir.is_absolute()).unwrap_or_else(env::temp_dir);
+        let dir: PathBuf = base.join(format!("{APP_DIR}.{}", process::id()));
+        // one left by a run that had this process id and did not end well
+        _ = fs::remove_dir_all(&dir);
+        DirBuilder::new().mode(PRIVATE).create(&dir)?;
+        Ok(Self(dir))
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for RunDir {
+    fn drop(&mut self) {
+        _ = fs::remove_dir_all(&self.0);
+    }
+}
 
 /// The home directory, by `HOME`.
 pub fn home() -> Option<PathBuf> {
@@ -69,6 +107,17 @@ pub fn default_config_file() -> Result<PathBuf> {
         None => home().ok_or_else(|| anyhow!("no home directory (HOME is not set): name a file with --config"))?.join(CONFIG_HOME),
     };
     Ok(base.join(APP_DIR).join(CONFIG_FILE))
+}
+
+/**
+The file of what the app remembers between runs: `gitter/state.toml`
+under `XDG_STATE_HOME` if that is an absolute path, else under
+`~/.local/state`. None without a home directory: nothing is remembered.
+*/
+pub fn state_file() -> Option<PathBuf> {
+    let xdg: Option<PathBuf> = env::var_os("XDG_STATE_HOME").map(PathBuf::from).filter(|dir| dir.is_absolute());
+    let base: PathBuf = xdg.or_else(|| home().map(|home| home.join(STATE_HOME)))?;
+    Some(base.join(APP_DIR).join(STATE_FILE))
 }
 
 /* ===== tests ============================================================== */

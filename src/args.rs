@@ -17,6 +17,10 @@ pub struct Cli {
     #[arg(long, global = true, value_name = "FILE")]
     pub config: Option<PathBuf>,
 
+    /// Never ask for a passphrase or about a host's key: a host that needs one is passed over.
+    #[arg(long, global = true)]
+    pub no_prompt: bool,
+
     #[command(subcommand)]
     pub cmd: Option<Cmd>,
 }
@@ -43,6 +47,17 @@ pub enum Cmd {
         /// Exit with status 2 if anything is uncommitted, stashed or out of sync.
         #[arg(long)]
         check: bool,
+    },
+
+    /// Fetch every remote of the projects, each host asked first whether it is there.
+    Fetch {
+        /// Only these projects [default: all that are not hidden or skipped].
+        #[arg(value_name = "PROJECT")]
+        projects: Vec<String>,
+
+        /// Also the projects that are hidden.
+        #[arg(short, long)]
+        all: bool,
     },
 
     /// Find repositories and print them as projects for the configuration file.

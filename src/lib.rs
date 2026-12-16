@@ -11,15 +11,22 @@ and `scan` writes entries for the file from the repositories it finds.
 */
 
 pub mod args;
+pub mod askpass;
 pub mod config;
+pub mod fetch;
 pub mod git;
 pub mod giturl;
 pub mod inventory;
+pub mod net;
 pub mod par;
 pub mod paths;
+pub mod proc;
 pub mod report;
 pub mod scan;
+pub mod ssh;
+pub mod state;
 pub mod status;
+pub mod sweep;
 pub mod tui;
 
 #[cfg(test)]

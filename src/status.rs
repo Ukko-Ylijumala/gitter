@@ -23,6 +23,7 @@ use strum::{Display as StrumDisplay, EnumIter, IntoEnumIterator};
 use crate::{
     config::{Project, Role},
     git::{ahead_behind, git, git_dir},
+    giturl::RemoteUrl,
     inventory::{RemoteInfo, role_of},
 };
 
@@ -39,6 +40,8 @@ const STASH: &str = "refs/stash";
 const HEAD_MARK: &str = "*";
 /// The file whose time is the time of the last fetch.
 const FETCH_HEAD: &str = "FETCH_HEAD";
+/// In a line of that file, between what was fetched and the URL it was fetched from.
+const FETCHED_OF: &str = " of ";
 
 /// A branch here against the same branch on a remote, as last fetched.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,6 +109,8 @@ pub struct Status {
     pub local: Local,
     /// When anything was last fetched; [None] if nothing ever was.
     pub fetched: Option<SystemTime>,
+    /// The remotes that fetch was from, by name: the others are older than that.
+    pub fetched_from: Vec<String>,
 }
 
 /// A line of `git for-each-ref`.
@@ -254,9 +259,27 @@ pub fn status(project: &Project, remotes: &[RemoteInfo]) -> Result<Status> {
     };
     let own = git_dir(dir)?;
     let busy: Option<Busy> = Busy::iter().find(|busy| busy.marks().iter().any(|mark| own.join(mark).exists()));
-    let fetched: Option<SystemTime> = fs::metadata(own.join(FETCH_HEAD)).and_then(|meta| meta.modified()).ok();
+    let fetch_head = own.join(FETCH_HEAD);
+    let fetched: Option<SystemTime> = fs::metadata(&fetch_head).and_then(|meta| meta.modified()).ok();
+    let fetched_from: Vec<String> = fetched_from(&fs::read_to_string(&fetch_head).unwrap_or_default(), remotes);
 
-    Ok(Status { branches, local: Local { dirty: changed.lines().count(), stashes, busy }, fetched })
+    Ok(Status { branches, local: Local { dirty: changed.lines().count(), stashes, busy }, fetched, fetched_from })
+}
+
+/**
+Which of `remotes` the last fetch was from, by what it left in
+`FETCH_HEAD`: every line there ends in ` of <URL>`, the URL without the
+user and the closing `.git`.
+*/
+fn fetched_from(fetch_head: &str, remotes: &[RemoteInfo]) -> Vec<String> {
+    let from: Vec<RemoteUrl> =
+        fetch_head.lines().filter_map(|line| line.rsplit_once(FETCHED_OF)).map(|(_, url)| RemoteUrl::parse(url)).collect();
+    let same = |a: &RemoteUrl, b: &RemoteUrl| a.host == b.host && a.path == b.path;
+    remotes
+        .iter()
+        .filter(|remote| from.iter().any(|url| same(url, &RemoteUrl::parse(&remote.url))))
+        .map(|remote| remote.name.clone())
+        .collect()
 }
 
 impl<'a> RefLine<'a> {

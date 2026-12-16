@@ -8,18 +8,25 @@ toggled. Nothing here draws or touches a repository.
 */
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use minitui::{Column, Filter, FilterOutcome, GridState, Scroll, Sort, Toast, Width, is_ctrl_c};
+use minitui::{
+    Column, Filter, FilterOutcome, GridState, LineEditor, LogBuffer, LogLevel, LogScroll, Scroll, Sort, Toast, Width, is_ctrl_c,
+};
 use std::{
     cmp::{Ordering, Reverse},
-    time::Duration,
+    collections::HashMap,
+    sync::mpsc::Sender,
+    time::{Duration, SystemTime},
 };
 
 use super::query;
 use crate::{
-    config::Config,
+    askpass::Question,
+    config::{Config, Role},
     inventory::Place,
     report::{Report, Survey, against},
+    state::State,
     status::{Against, Standing},
+    sweep::{Event, HostState, Job, JobState, Skip, plan},
 };
 
 /// The columns before the hosts' and after them.
@@ -27,6 +34,8 @@ const LEADING: [&str; 3] = ["project", "branch", "local"];
 const TRAILING: [&str; 2] = ["fetched", "commit"];
 /// How long a word about the last key stays in the status line.
 const TOAST_TTL: Duration = Duration::from_secs(4);
+/// How many lines of what happened are kept.
+const LOG_LINES: usize = 1000;
 
 /// What a column of the table is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,12 +59,33 @@ pub enum Row {
 }
 
 /// What a key asks of the loop that the state cannot do itself.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Action {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action<'a> {
     None,
     Quit,
     /// Look at the repositories again.
     Reread,
+    /// Fetch these remotes.
+    Fetch(Vec<Job<'a>>),
+    /// Call the fetch under way off.
+    Stop,
+}
+
+/// Something ssh asks, and where the answer goes; none declines.
+#[derive(Debug)]
+pub struct Asked {
+    pub question: Question,
+    pub reply: Sender<Option<String>>,
+}
+
+/// How the fetch under way, or the last one, has gone so far.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Tally {
+    /// How many remotes it is of.
+    pub jobs: usize,
+    pub fetched: usize,
+    pub failed: usize,
+    pub skipped: usize,
 }
 
 /// The state of the main view.
@@ -82,6 +112,32 @@ pub struct App<'a> {
     pub toast: Toast,
     /// Whether the repositories are being looked at again.
     pub reading: bool,
+    /// When each remote was last fetched by this app.
+    pub state: &'a State,
+    /// What the last fetch found of each host, by its name in the remotes' URLs.
+    pub hosts: HashMap<String, HostState>,
+    /// Where the fetch of each remote is, or ended: by project and remote.
+    pub jobs: HashMap<(String, String), JobState>,
+    /// Whether a fetch is under way.
+    pub sweeping: bool,
+    pub tally: Tally,
+    /// What happened, line by line, and whether its pane is open.
+    pub log: LogBuffer,
+    pub log_open: bool,
+    pub log_scroll: LogScroll,
+    /// What ssh is asking, and the answer as far as it is typed.
+    pub asked: Option<Asked>,
+    pub answer: LineEditor,
+    /// Whether that is what ssh asked last, again: the answer was not it.
+    pub asked_again: bool,
+    last_prompt: Option<String>,
+}
+
+impl Tally {
+    /// How many of the jobs have ended, one way or another.
+    pub fn ended(&self) -> usize {
+        self.fetched + self.failed + self.skipped
+    }
 }
 
 impl Col {
@@ -95,8 +151,8 @@ impl Col {
     }
 }
 
-/// The table's columns, the hosts' between the fixed ones.
-pub fn columns(places: &[Place]) -> Vec<Column<'_>> {
+/// The table's columns, those titled `places` between the fixed ones.
+pub fn columns<S: AsRef<str>>(places: &[S]) -> Vec<Column<'_>> {
     let [project, branch, local] = LEADING;
     let [fetched, commit] = TRAILING;
     let mut columns: Vec<Column> = vec![
@@ -104,10 +160,15 @@ pub fn columns(places: &[Place]) -> Vec<Column<'_>> {
         Column::new(branch, Width::Fit { min: 0, max: 24 }).priority(3),
         Column::new(local, Width::CONTENT).priority(8).descending_first(),
     ];
-    columns.extend(places.iter().map(|place| Column::new(place.label(), Width::CONTENT).priority(7).descending_first()));
+    columns.extend(places.iter().map(|place| Column::new(place.as_ref(), Width::CONTENT).priority(7).descending_first()));
     columns.push(Column::new(fetched, Width::CONTENT).priority(2).descending_first());
     columns.push(Column::new(commit, Width::CONTENT).priority(1).descending_first());
     columns
+}
+
+/// `n remotes`, or the one.
+fn remotes(n: usize) -> String {
+    if n == 1 { "1 remote".to_string() } else { format!("{n} remotes") }
 }
 
 /// How far from in sync a standing is, the worst highest, and by how many commits.
@@ -122,7 +183,7 @@ fn severity(standing: Standing) -> (u8, u32) {
 }
 
 impl<'a> App<'a> {
-    pub fn new(config: &'a Config, survey: Survey<'a>) -> Self {
+    pub fn new(config: &'a Config, survey: Survey<'a>, state: &'a State) -> Self {
         let mut app = Self {
             config,
             survey,
@@ -137,6 +198,18 @@ impl<'a> App<'a> {
             help: None,
             toast: Toast::new().ttl(TOAST_TTL),
             reading: false,
+            state,
+            hosts: HashMap::new(),
+            jobs: HashMap::new(),
+            sweeping: false,
+            tally: Tally::default(),
+            log: LogBuffer::new(LOG_LINES),
+            log_open: false,
+            log_scroll: LogScroll::new(),
+            asked: None,
+            answer: LineEditor::default(),
+            asked_again: false,
+            last_prompt: None,
         };
         app.arrange();
         app
@@ -284,7 +357,7 @@ impl<'a> App<'a> {
             }
             Some(Col::Fetched) => {
                 // by age: the oldest fetch is the largest
-                let fetched = |report: &Report| report.standing().and_then(|status| status.fetched).map(Reverse);
+                let fetched = |report: &Report| self.oldest_fetch(report).map(Reverse);
                 sort.cmp_opt(fetched(a), fetched(b))
             }
             Some(Col::Commit) => {
@@ -303,7 +376,8 @@ impl<'a> App<'a> {
     /// Sort by the column the cursor is on (the first without one); again turns it round.
     fn sort_by_column(&mut self) {
         let column: usize = self.grid.column().unwrap_or(0);
-        let columns: Vec<Column> = columns(&self.survey.places);
+        let titles: Vec<&str> = self.survey.places.iter().map(Place::label).collect();
+        let columns: Vec<Column> = columns(&titles);
         let sort: Sort = match self.sort {
             Some(mut sort) if sort.column == column => {
                 sort.reverse();
@@ -321,9 +395,13 @@ impl<'a> App<'a> {
     /* ===== keys ============================================================ */
 
     /// One key.
-    pub fn key(&mut self, key: KeyEvent) -> Action {
+    pub fn key(&mut self, key: KeyEvent) -> Action<'a> {
         if is_ctrl_c(key) {
             return Action::Quit;
+        }
+        if self.asked.is_some() {
+            self.answer_key(key);
+            return Action::None;
         }
         if let Some(scroll) = &mut self.help {
             match key.code {
@@ -352,6 +430,13 @@ impl<'a> App<'a> {
         match key.code {
             KeyCode::Char('q') => return Action::Quit,
             KeyCode::Char('r') => return Action::Reread,
+            KeyCode::Char('f') => return self.fetch_selected(),
+            KeyCode::Char('F') => return self.fetch_listed(),
+            KeyCode::Char('X') if self.sweeping => return Action::Stop,
+            KeyCode::Char('L') => {
+                self.log_open = !self.log_open;
+                self.log_scroll.follow();
+            }
             KeyCode::Char('?') | KeyCode::F(1) => self.help = Some(Scroll::new()),
             KeyCode::Char('/') => self.filter.start(),
             KeyCode::Esc if self.filter.is_active() => {
@@ -398,6 +483,200 @@ impl<'a> App<'a> {
         Action::None
     }
 
+    /// A key while ssh waits for an answer: Enter gives it, Esc declines.
+    fn answer_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Enter => self.reply(true),
+            KeyCode::Esc => self.reply(false),
+            _ => _ = self.answer.handle_key(key),
+        }
+    }
+
+    /// Send what was typed to who asked, or that nothing is given.
+    fn reply(&mut self, given: bool) {
+        let answer: String = self.answer.take();
+        if let Some(asked) = self.asked.take() {
+            // nobody waiting any more is their loss
+            _ = asked.reply.send(given.then_some(answer));
+        }
+    }
+
+    /// ssh asks something: put it to the user.
+    pub fn ask(&mut self, asked: Asked) {
+        self.reply(false);
+        self.answer = LineEditor::default().secret(asked.question.secret);
+        self.asked_again = self.last_prompt.as_deref() == Some(asked.question.prompt.as_str());
+        self.last_prompt = Some(asked.question.prompt.clone());
+        self.asked = Some(asked);
+    }
+
+    /* ===== fetching ======================================================== */
+
+    /// The remotes of the cursor's project to fetch: on a host's column those there, else all.
+    fn fetch_selected(&mut self) -> Action<'a> {
+        let Some(report) = self.selected() else { return Action::None };
+        let mut jobs: Vec<Job<'a>> = plan([report], None);
+        if let Some(Col::Place(i)) = self.column() {
+            let place: &Place = &self.survey.places[i];
+            jobs.retain(|job| report.remotes_in(place).any(|remote| remote.name == job.remote));
+        }
+        self.fetch(jobs)
+    }
+
+    /// Every remote of every project listed.
+    fn fetch_listed(&mut self) -> Action<'a> {
+        let listed = self.rows.iter().filter_map(|row| self.report(row));
+        self.fetch(plan(listed, None))
+    }
+
+    fn fetch(&mut self, jobs: Vec<Job<'a>>) -> Action<'a> {
+        if self.sweeping {
+            self.toast.warn("a fetch is under way: X calls it off");
+            return Action::None;
+        }
+        if jobs.is_empty() {
+            self.toast.info("no remote to fetch there");
+            return Action::None;
+        }
+        Action::Fetch(jobs)
+    }
+
+    /// A fetch of `jobs` begins: what the last one found of them is forgotten.
+    pub fn begin_sweep(&mut self, jobs: &[Job]) {
+        for job in jobs {
+            self.jobs.remove(&(job.project.name.clone(), job.remote.clone()));
+        }
+        self.hosts.clear();
+        self.last_prompt = None;
+        self.sweeping = true;
+        self.tally = Tally { jobs: jobs.len(), ..Tally::default() };
+        self.log.info(format!("fetching {}", remotes(jobs.len())));
+    }
+
+    /// Something happened in the fetch under way.
+    pub fn sweep_event(&mut self, event: Event<'a>) {
+        match event {
+            Event::Host { host, state } => {
+                match &state {
+                    HostState::Offline(why) => {
+                        let note: Option<&String> =
+                            self.config.label_of(&host).and_then(|label| self.config.hosts.get(label)).and_then(|host| host.note.as_ref());
+                        let note: String = note.map_or_else(String::new, |note| format!(": {note}"));
+                        self.log.warn(format!("{host}: offline ({why}){note}"));
+                    }
+                    HostState::Locked(why) => self.log.warn(format!("{host}: locked ({why})")),
+                    HostState::Asking => self.log.info(format!("{host}: ssh needs to know something")),
+                    HostState::Up => self.log.info(format!("{host}: there")),
+                    HostState::Probing => {}
+                }
+                self.hosts.insert(host, state);
+            }
+            Event::Job { project, remote, state } => {
+                match &state {
+                    JobState::Done(brought) => {
+                        self.tally.fetched += 1;
+                        let what: &str = if brought.is_empty() { "nothing new" } else { brought };
+                        self.log.info(format!("{project}/{remote}: {what}"));
+                    }
+                    JobState::Failed(why) => {
+                        self.tally.failed += 1;
+                        self.log.error(format!("{project}/{remote}: {why}"));
+                    }
+                    JobState::Skipped(_) => self.tally.skipped += 1,
+                    JobState::Queued | JobState::Running => {}
+                }
+                self.jobs.insert((project.to_string(), remote), state);
+            }
+            Event::Read(report) => {
+                let name: &str = &report.project().name;
+                if let Some(old) = self.survey.reports.iter_mut().find(|old| old.project().name == name) {
+                    *old = *report;
+                    self.arrange();
+                }
+            }
+            Event::Note(note) => self.log.warn(note),
+            Event::Finished => self.end_sweep(),
+        }
+    }
+
+    /// The fetch is over: say how it went, and what it could not find out.
+    fn end_sweep(&mut self) {
+        self.sweeping = false;
+        let Tally { fetched, failed, skipped, .. } = self.tally;
+        let mut word: String = format!("{fetched} fetched");
+        if failed > 0 {
+            word.push_str(&format!(", {failed} failed"));
+        }
+        if skipped > 0 {
+            word.push_str(&format!(", {skipped} passed over"));
+        }
+        let stranded: usize = self.survey.reports.iter().filter(|report| self.stranded(report)).count();
+        if stranded > 0 {
+            word.push_str(&format!("; {stranded} with work only a host that is offline would get"));
+        }
+        let level: LogLevel = match (failed, skipped + stranded) {
+            (0, 0) => LogLevel::Info,
+            (0, _) => LogLevel::Warn,
+            _ => LogLevel::Error,
+        };
+        self.log.push(level, word.clone());
+        self.toast.show(level, word);
+    }
+
+    /// Whether the project has work, and every remote it is synced with was passed over as offline.
+    fn stranded(&self, report: &Report) -> bool {
+        let mut synced = report.item.checkout.remotes().iter().filter(|remote| remote.role == Role::Sync).peekable();
+        report.needs_attention()
+            && synced.peek().is_some()
+            && synced.all(|remote| self.job(report, &remote.name) == Some(&JobState::Skipped(Skip::Offline)))
+    }
+
+    /// Where the fetch of `remote` of the project of `report` is, if one was asked for.
+    pub fn job(&self, report: &Report, remote: &str) -> Option<&JobState> {
+        self.jobs.get(&(report.project().name.clone(), remote.to_string()))
+    }
+
+    /// What the last fetch found of the hosts in `place`: the worst of it.
+    pub fn place_state(&self, place: &Place) -> Option<&HostState> {
+        let rank = |state: &HostState| match state {
+            HostState::Up => 0,
+            HostState::Probing => 1,
+            HostState::Asking => 2,
+            HostState::Locked(_) => 3,
+            HostState::Offline(_) => 4,
+        };
+        let here = |host: &str| match place {
+            Place::Host(label) => self.config.label_of(host) == Some(label.as_str()),
+            Place::Unlisted(name) => name == host,
+            Place::Local => false,
+        };
+        self.hosts.iter().filter(|(host, _)| here(host)).map(|(_, state)| state).max_by_key(|state| rank(state))
+    }
+
+    /**
+    When `remote` of the project of `report` was last fetched: by this
+    app, or by the last fetch anybody ran in the repository if that was
+    from it.
+    */
+    pub fn fetched_of(&self, report: &Report, remote: &str) -> Option<SystemTime> {
+        let here: Option<SystemTime> = self.state.fetched(&report.project().name, remote);
+        let last: Option<SystemTime> =
+            report.standing().filter(|status| status.fetched_from.iter().any(|from| from == remote)).and_then(|status| status.fetched);
+        here.max(last)
+    }
+
+    /**
+    How old what is shown of the project is: the oldest fetch among the
+    remotes it is synced with (among all, when it is synced with none).
+    None without remotes; a remote never fetched is older than any time.
+    */
+    pub fn oldest_fetch(&self, report: &Report) -> Option<Option<SystemTime>> {
+        let remotes = report.item.checkout.remotes();
+        let synced: Vec<_> = remotes.iter().filter(|remote| remote.role == Role::Sync).collect();
+        let counted: Vec<_> = if synced.is_empty() { remotes.iter().collect() } else { synced };
+        counted.iter().map(|remote| self.fetched_of(report, &remote.name)).min()
+    }
+
     /// The keys that move the cursor: ← → the column, the rest the row, past the headings.
     fn navigate(&mut self, key: KeyEvent) {
         if !key.modifiers.is_empty() {
@@ -407,6 +686,8 @@ impl<'a> App<'a> {
         match key.code {
             KeyCode::Left => self.grid.previous_column(width),
             KeyCode::Right => self.grid.next_column(width),
+            // with the log open, a page is the log's
+            KeyCode::PageUp | KeyCode::PageDown if self.log_open => _ = self.log_scroll.key(key),
             _ => {
                 let rows: &[Row] = &self.rows;
                 _ = self.grid.cursor.nav(len).selectable(|i| matches!(rows.get(i), Some(Row::Project(_)))).key(key);
@@ -422,7 +703,7 @@ mod tests {
     use super::*;
     use crate::tui::fake;
 
-    fn press(app: &mut App, code: KeyCode) -> Action {
+    fn press<'a>(app: &mut App<'a>, code: KeyCode) -> Action<'a> {
         app.key(KeyEvent::new(code, KeyModifiers::NONE))
     }
 
@@ -450,7 +731,8 @@ mod tests {
     #[test]
     fn projects_under_their_groups_in_the_order_of_the_configuration() {
         let config = fake::config();
-        let mut app = App::new(&config, fake::survey(&config));
+        let state = State::default();
+        let mut app = App::new(&config, fake::survey(&config), &state);
         assert_eq!(listed(&app), ["gamma", "[tools]", "alpha", "beta", "[libs]", "epsilon"]);
         assert_eq!(on(&app), "gamma", "the cursor starts on the first project");
         assert_eq!(app.counts(), (4, 4, 2));
@@ -466,7 +748,8 @@ mod tests {
     #[test]
     fn the_cursor_steps_over_the_headings() {
         let config = fake::config();
-        let mut app = App::new(&config, fake::survey(&config));
+        let state = State::default();
+        let mut app = App::new(&config, fake::survey(&config), &state);
         _ = press(&mut app, KeyCode::Down);
         assert_eq!(on(&app), "alpha");
         _ = press(&mut app, KeyCode::Char('j'));
@@ -483,7 +766,8 @@ mod tests {
     #[test]
     fn the_columns_are_the_hosts_between_the_fixed_ones() {
         let config = fake::config();
-        let mut app = App::new(&config, fake::survey(&config));
+        let state = State::default();
+        let mut app = App::new(&config, fake::survey(&config), &state);
         assert_eq!((app.width(), app.column()), (7, None));
         let across: Vec<Option<Col>> = (0..8).map(|i| Col::at(i, 2)).collect();
         assert_eq!(
@@ -507,7 +791,8 @@ mod tests {
     #[test]
     fn only_what_needs_attention() {
         let config = fake::config();
-        let mut app = App::new(&config, fake::survey(&config));
+        let state = State::default();
+        let mut app = App::new(&config, fake::survey(&config), &state);
         _ = press(&mut app, KeyCode::Down);
         _ = press(&mut app, KeyCode::Char('!'));
         assert_eq!(listed(&app), ["gamma", "[tools]", "beta"]);
@@ -519,7 +804,8 @@ mod tests {
     #[test]
     fn the_filter_is_typed_kept_and_dropped() {
         let config = fake::config();
-        let mut app = App::new(&config, fake::survey(&config));
+        let state = State::default();
+        let mut app = App::new(&config, fake::survey(&config), &state);
         _ = press(&mut app, KeyCode::Char('/'));
         type_in(&mut app, "tools");
         assert_eq!(listed(&app), ["[tools]", "alpha", "beta"]);
@@ -544,7 +830,8 @@ mod tests {
     #[test]
     fn sorted_by_the_column_the_cursor_is_on() {
         let config = fake::config();
-        let mut app = App::new(&config, fake::survey(&config));
+        let state = State::default();
+        let mut app = App::new(&config, fake::survey(&config), &state);
         _ = press(&mut app, KeyCode::Char('g'));
         // no column: by name
         _ = press(&mut app, KeyCode::Char('s'));
@@ -587,7 +874,8 @@ mod tests {
     #[test]
     fn read_again_the_cursor_stays_on_its_project_and_its_host() {
         let config = fake::config();
-        let mut app = App::new(&config, fake::survey(&config));
+        let state = State::default();
+        let mut app = App::new(&config, fake::survey(&config), &state);
         _ = press(&mut app, KeyCode::End);
         for _ in 0..5 {
             _ = press(&mut app, KeyCode::Right);
@@ -606,10 +894,156 @@ mod tests {
         assert_eq!(listed(&app), ["gamma", "[tools]", "beta", "[libs]", "epsilon"]);
     }
 
+    fn jobs_of(action: Action) -> Vec<String> {
+        match action {
+            Action::Fetch(jobs) => jobs.iter().map(|job| format!("{}/{}", job.project.name, job.remote)).collect(),
+            other => panic!("no fetch: {other:?}"),
+        }
+    }
+
+    fn job_event(project: &'static str, remote: &str, state: JobState) -> Event<'static> {
+        Event::Job { project, remote: remote.to_string(), state }
+    }
+
+    #[test]
+    fn what_a_fetch_is_of() {
+        let config = fake::config();
+        let state = State::default();
+        let mut app = App::new(&config, fake::survey(&config), &state);
+        _ = press(&mut app, KeyCode::Down);
+        assert_eq!(jobs_of(press(&mut app, KeyCode::Char('f'))), ["alpha/origin", "alpha/backup"]);
+        // on a host's column: the remote there
+        for _ in 0..5 {
+            _ = press(&mut app, KeyCode::Right);
+        }
+        assert_eq!(jobs_of(press(&mut app, KeyCode::Char('f'))), ["alpha/backup"]);
+        _ = press(&mut app, KeyCode::Down);
+        assert_eq!(press(&mut app, KeyCode::Char('f')), Action::None, "beta has nothing on work");
+        _ = press(&mut app, KeyCode::End);
+        assert_eq!(press(&mut app, KeyCode::Char('f')), Action::None, "epsilon is not cloned");
+
+        // everything listed, and only that
+        assert_eq!(jobs_of(press(&mut app, KeyCode::Char('F'))), ["gamma/origin", "alpha/origin", "alpha/backup", "beta/origin"]);
+        _ = press(&mut app, KeyCode::Char('/'));
+        type_in(&mut app, "beta");
+        _ = press(&mut app, KeyCode::Enter);
+        assert_eq!(jobs_of(press(&mut app, KeyCode::Char('F'))), ["beta/origin"]);
+    }
+
+    #[test]
+    fn a_fetch_as_it_goes_and_how_it_went() {
+        let config = fake::config();
+        let state = State::default();
+        let mut app = App::new(&config, fake::survey(&config), &state);
+        let jobs: Vec<Job> = match press(&mut app, KeyCode::Char('F')) {
+            Action::Fetch(jobs) => jobs,
+            other => panic!("no fetch: {other:?}"),
+        };
+        assert_eq!(press(&mut app, KeyCode::Char('X')), Action::None, "nothing to call off yet");
+        app.begin_sweep(&jobs);
+        assert!(app.sweeping && app.tally.jobs == 4);
+        assert_eq!(press(&mut app, KeyCode::Char('F')), Action::None, "one at a time");
+        assert_eq!(press(&mut app, KeyCode::Char('X')), Action::Stop);
+
+        let (forge, work) = (Place::Host("forge".to_string()), Place::Host("work".to_string()));
+        app.sweep_event(Event::Host { host: "example.com".to_string(), state: HostState::Up });
+        app.sweep_event(Event::Host { host: "git.example.org".to_string(), state: HostState::Offline("no answer".to_string()) });
+        assert_eq!(app.place_state(&forge), Some(&HostState::Up));
+        assert_eq!(app.place_state(&work), Some(&HostState::Offline("no answer".to_string())));
+
+        app.sweep_event(job_event("alpha", "origin", JobState::Running));
+        let alpha = &app.survey.reports[1];
+        assert_eq!(app.job(alpha, "origin"), Some(&JobState::Running));
+        app.sweep_event(job_event("alpha", "origin", JobState::Done("main".to_string())));
+        app.sweep_event(job_event("beta", "origin", JobState::Failed("bad object".to_string())));
+        for project in ["gamma", "alpha"] {
+            let remote: &str = if project == "gamma" { "origin" } else { "backup" };
+            app.sweep_event(job_event(project, remote, JobState::Skipped(Skip::Offline)));
+        }
+        assert_eq!(app.tally, Tally { jobs: 4, fetched: 1, failed: 1, skipped: 2 });
+        assert_eq!(app.tally.ended(), 4);
+
+        app.sweep_event(Event::Finished);
+        assert!(!app.sweeping);
+        // gamma is behind, and the only remote it is synced with was not reached
+        let word: &str = app.toast.get().unwrap().1;
+        assert_eq!(word, "1 fetched, 1 failed, 2 passed over; 1 with work only a host that is offline would get");
+        let logged: Vec<String> = app.log.with(|entries| entries.iter().map(|entry| entry.msg.clone()).collect());
+        assert_eq!(logged[0], "fetching 4 remotes");
+        assert!(logged.contains(&"git.example.org: offline (no answer)".to_string()), "{logged:#?}");
+        assert!(logged.contains(&"beta/origin: bad object".to_string()));
+    }
+
+    #[test]
+    fn a_project_read_after_its_fetch_takes_the_place_of_what_was_known() {
+        let config = fake::config();
+        let state = State::default();
+        let mut app = App::new(&config, fake::survey(&config), &state);
+        _ = press(&mut app, KeyCode::Char('!'));
+        assert_eq!(listed(&app), ["gamma", "[tools]", "beta"]);
+        // delta's report is one of a project in sync: as if beta had turned out to be
+        let mut fresh = fake::survey(&config).reports.remove(3);
+        fresh.item.project = config.project("beta").unwrap();
+        app.sweep_event(Event::Read(Box::new(fresh)));
+        assert_eq!(listed(&app), ["gamma"]);
+    }
+
+    #[test]
+    fn how_old_what_is_shown_is() {
+        let config = fake::config();
+        let state = State::default();
+        let app = App::new(&config, fake::survey(&config), &state);
+        let hour_ago = fake::now() - Duration::from_secs(3600);
+        let (alpha, epsilon) = (&app.survey.reports[1], &app.survey.reports[4]);
+        assert_eq!(app.fetched_of(alpha, "origin"), Some(hour_ago), "by the repository's last fetch");
+        // a fetch of this app's own since
+        state.record_fetch("alpha", "origin", fake::now());
+        assert_eq!(app.fetched_of(alpha, "origin"), Some(fake::now()));
+        assert_eq!(app.fetched_of(alpha, "backup"), Some(hour_ago));
+        assert_eq!(app.oldest_fetch(alpha), Some(Some(fake::now())), "of what it is synced with: the mirror does not count");
+        assert_eq!(app.oldest_fetch(epsilon), None);
+    }
+
+    #[test]
+    fn what_ssh_asks_is_answered_or_declined() {
+        let config = fake::config();
+        let state = State::default();
+        let mut app = App::new(&config, fake::survey(&config), &state);
+        let question = || Question { prompt: "Enter passphrase for key 'k':".to_string(), secret: true, notice: false };
+        let ask = |app: &mut App| {
+            let (reply, answer) = std::sync::mpsc::channel();
+            app.ask(Asked { question: question(), reply });
+            answer
+        };
+
+        let answer = ask(&mut app);
+        assert!(app.answer.is_secret() && !app.asked_again);
+        type_in(&mut app, "qf");
+        assert!(app.filter.text().is_empty() && app.asked.is_some(), "the keys are the answer's, `q` too");
+        assert_eq!(press(&mut app, KeyCode::Enter), Action::None);
+        assert_eq!(answer.recv().unwrap().as_deref(), Some("qf"));
+        assert!(app.asked.is_none() && app.answer.is_empty());
+
+        // the same again: that was not it
+        let answer = ask(&mut app);
+        assert!(app.asked_again);
+        type_in(&mut app, "x");
+        _ = press(&mut app, KeyCode::Esc);
+        assert_eq!(answer.recv().unwrap(), None);
+        assert!(app.answer.is_empty(), "what was typed is not kept");
+
+        // quit with a question up: whoever asked gets no answer
+        let answer = ask(&mut app);
+        assert_eq!(app.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)), Action::Quit);
+        app.asked = None;
+        assert!(answer.recv().is_err());
+    }
+
     #[test]
     fn the_help_takes_the_keys_while_it_is_up() {
         let config = fake::config();
-        let mut app = App::new(&config, fake::survey(&config));
+        let state = State::default();
+        let mut app = App::new(&config, fake::survey(&config), &state);
         _ = press(&mut app, KeyCode::Char('?'));
         assert!(app.help.is_some());
         assert_eq!(press(&mut app, KeyCode::Down), Action::None);

@@ -19,6 +19,8 @@ crossterm = "0.29"
 # the projects and hosts of a configuration keep the order they were written in
 indexmap = { version = "2", features = ["serde"] }
 ratatui = { version = "0.30", default-features = false, features = ["crossterm_0_29"] }
+# in the tree through minitui; here to end a whole process group that ran out of time
+rustix = { version = "1", features = ["process"] }
 serde = { version = "1", features = ["derive"] }
 strum = { version = "0.28", features = ["derive"] }
 # preserve_order: the merged layers' tables stay in file order, which is column order
@@ -34,6 +36,8 @@ features = ["config-toml"]
 [dependencies.minitui]
 git = "https://github.com/Ukko-Ylijumala/minitui-rs"
 version = "0.1.15"
+# local: the log's times in the system's time zone
+features = ["local"]
 
 # the plain table of `gitter list`
 [dependencies.miniutils]

@@ -5,9 +5,9 @@ who works on more than one machine and uses the remotes to carry the work
 between them.
 
 **Status: early.** The configuration, the inventory of projects, their
-status as of the last fetch, the TUI that shows it, and the `status` /
-`list` / `scan` / `add` commands are there. Fetching and syncing are not
-yet: nothing here asks a remote anything.
+status, the TUI that shows it, fetching, and the `status` / `fetch` /
+`list` / `scan` / `add` commands are there. Syncing (merging and pushing)
+is not yet: nothing here changes a branch or a remote.
 
 ## Configuration
 
@@ -25,6 +25,8 @@ stale_after = "6h"      # a fetch older than this is shown as stale
 jobs_per_host = 4
 on_diverged = "ask"     # ask | rebase | merge
 key_lifetime = "1h"     # a key unlocked here stays in the agent this long; "0" for no limit
+connect_timeout = "5s"  # a host that does not answer in this time is offline
+fetch_timeout = "2m"    # one fetch may take this long
 
 # The columns, in this order: a label, and the hosts whose remotes it holds.
 [host.forge]
@@ -91,6 +93,10 @@ read again every half a minute, and on `r`.
 | `a` | hidden and skipped projects too |
 | `d`, `Enter` | the project's pane |
 | `r` | read the repositories again |
+| `f` | fetch the project's remotes; on a host's column only its remote there |
+| `F` | fetch every remote of every project listed |
+| `X` | call the fetch under way off |
+| `L` | the log; `PgUp` `PgDn` move it while it is open |
 | `?`, `F1` | help |
 | `q`, `Ctrl-C` | quit |
 
@@ -101,13 +107,50 @@ and the path, and every word must hold. A word may ask one thing instead:
 `is:attention`, `is:clean`, `is:missing`, `is:hidden`, `is:held`;
 `g:GROUP`, `h:HOST`, `b:BRANCH`.
 
+A standing is as of the last fetch of its remote, and faint when that is
+older than `stale_after`. While a fetch is under way a cell says where its
+remote's is: `·` waiting, `⟳` running, `✗` failed. The head of a host's
+column is marked `⊘` when the host was not reached and `✗` when it lets
+nobody in.
+
 Where the output is not a terminal, `gitter` alone prints what
 `gitter status` does.
+
+## Fetching
+
+A fetch asks each host once, before any of its remotes:
+
+- **Whether it is there.** A host that does not answer within
+  `connect_timeout` is offline, said once (with the `note` of its
+  `[host]` table, such as `VPN`), and its remotes are passed over. That
+  is no failure: nothing was wrong with them.
+- **Whether it lets you in**, for a remote reached by ssh. If a key needs
+  its passphrase, ssh is run once for the host and asks for it: in a
+  dialog of the TUI, on the terminal for `gitter fetch`. The key then
+  stays in the ssh agent for `key_lifetime`, so the fetches that follow,
+  and the next host that takes the same key, ask nothing. ssh picks the
+  key: it asks only for the one the host accepts. A host whose key ssh
+  does not know is asked about the same way.
+
+Without an ssh agent (`SSH_AUTH_SOCK`), as in a session opened over ssh,
+one is started for the run and ends with it, its keys with it.
+
+`--no-prompt` asks nothing: a host that needs an answer is locked, and
+its remotes are passed over. A passphrase goes from you to ssh and is
+kept nowhere by gitter.
+
+Remotes reached by HTTPS are fetched with whatever git's credential
+helper has; nothing is asked for them.
+
+When each remote was last fetched is kept in
+`~/.local/state/gitter/state.toml` (under `XDG_STATE_HOME` if set). git
+itself remembers one such time for a whole repository.
 
 ## Commands
 
 ```
 gitter status [--all] [--branches] [--check]
+gitter fetch [PROJECT...] [--all] [--no-prompt]
 gitter list [--all]
 gitter scan DIR... [--owner NAME]... [--author TEXT]... [--depth N]
 gitter add [DIR] [--name NAME] [--group GROUP] [--hidden]
@@ -138,6 +181,12 @@ qux     | new    | clean               | absent| -            | never    | 1 d a
 - `--check` exits with status 2 if any project has work its synced
   remotes lack: changes, stashes, or a branch not in sync. A mirror that
   lags is not counted.
+
+`fetch` fetches every remote of the projects named (all that are not
+hidden or skipped, without names), a line each as it ends; see
+[Fetching](#fetching). It exits with 0 when all were fetched, 1 when a
+fetch failed, and 3 when none failed but some were passed over because
+their host was offline or locked.
 
 `scan` prints `[project.*]` tables for the repositories under the
 directories that the configuration does not have yet, so its output can
