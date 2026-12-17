@@ -27,6 +27,7 @@ use strum::{Display, EnumIter, IntoEnumIterator};
 use super::query;
 use crate::{
     askpass::Question,
+    branch::{Listed, Target},
     giturl::RemoteUrl,
     config::{Config, OnDiverged, Project, Role},
     edit::{Addition, Change, ProjectEdit, RemoteEdit, RemoteEdits},
@@ -108,6 +109,10 @@ pub enum Action<'a> {
     Look(Look<'a>),
     /// Change the configuration files; how that went is [said](App::edited).
     Edit(Change),
+    /// List the branches of a project's repository, to be [put up](App::show_branches).
+    Branches(&'a Project),
+    /// Check a branch out there; how that went is [said](App::switched).
+    Switch(&'a Project, Target),
 }
 
 /// A sync that was asked for: of which projects, and how far it goes.
@@ -158,6 +163,17 @@ pub struct ProjectForm {
     group: Option<String>,
     hidden: bool,
     remotes: Vec<(String, String)>,
+}
+
+/// The branches of a project, up for one to be switched to.
+#[derive(Debug)]
+pub struct BranchList<'a> {
+    pub project: &'a Project,
+    pub listed: Vec<Listed>,
+    /// The cursor: which of `listed` it is on.
+    pub at: usize,
+    /// The name of a new one, while it is typed.
+    pub naming: Option<LineEditor>,
 }
 
 /// A project to be added, as far as it is typed.
@@ -225,6 +241,8 @@ pub struct App<'a> {
     follow: Option<String>,
     /// The groups, when they are up to be changed.
     pub groups: Option<GroupList>,
+    /// The branches of the cursor's project, when they are up.
+    pub branches: Option<BranchList<'a>>,
     /// A closer look at a project, when one is up.
     pub page: Option<(Page, Scroll)>,
     pub toast: Toast,
@@ -357,6 +375,7 @@ impl<'a> App<'a> {
             adding: None,
             follow: None,
             groups: None,
+            branches: None,
             page: None,
             toast: Toast::new().ttl(TOAST_TTL),
             reading: false,
@@ -672,6 +691,96 @@ impl<'a> App<'a> {
         Action::None
     }
 
+    /// The branches of the cursor's project are asked for.
+    fn list_branches(&mut self) -> Action<'a> {
+        let Some(report) = self.selected() else { return Action::None };
+        let project: &'a Project = report.project();
+        match report.standing() {
+            Some(_) => Action::Branches(project),
+            None => {
+                self.toast.info(format!("{}: no repository here to have branches", project.name));
+                Action::None
+            }
+        }
+    }
+
+    /// Put the branches of `project` up, the cursor on the one checked out, or say why there are none.
+    pub fn show_branches(&mut self, project: &'a Project, listed: Result<Vec<Listed>>) {
+        match listed {
+            Ok(listed) => {
+                let at: usize = listed.iter().position(|branch| branch.current).unwrap_or(0);
+                self.branches = Some(BranchList { project, listed, at, naming: None });
+            }
+            Err(e) => {
+                self.toast.error("the branches could not be listed (L: the log says why)");
+                self.log.error(format!("{}: {e:#}", project.name));
+            }
+        }
+    }
+
+    /// A key while the branches are up.
+    fn branches_key(&mut self, key: KeyEvent) -> Action<'a> {
+        let Some(mut list) = self.branches.take() else { return Action::None };
+        if let Some(mut editor) = list.naming.take() {
+            match key.code {
+                KeyCode::Esc => self.branches = Some(list),
+                KeyCode::Enter => match editor.take().trim() {
+                    "" => self.branches = Some(list),
+                    name => return self.switch(list.project, Target::New(name.to_string())),
+                },
+                _ => {
+                    _ = editor.handle_key(key);
+                    list.naming = Some(editor);
+                    self.branches = Some(list);
+                }
+            }
+            return Action::None;
+        }
+        let last: usize = list.listed.len().saturating_sub(1);
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q' | 'b') => return Action::None,
+            KeyCode::Up | KeyCode::Char('k') => list.at = list.at.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => list.at = (list.at + 1).min(last),
+            KeyCode::Home => list.at = 0,
+            KeyCode::End => list.at = last,
+            KeyCode::Char('n') => list.naming = Some(LineEditor::default()),
+            KeyCode::Enter => match list.listed.get(list.at) {
+                Some(branch) if branch.current => {
+                    self.toast.info(format!("{}: {} is the one checked out", list.project.name, branch.name));
+                    return Action::None;
+                }
+                Some(branch) => return self.switch(list.project, branch.target()),
+                None => {}
+            },
+            _ => {}
+        }
+        self.branches = Some(list);
+        Action::None
+    }
+
+    /// Check `target` out in `project`, unless something is under way that reads its branches.
+    fn switch(&mut self, project: &'a Project, target: Target) -> Action<'a> {
+        match self.busy() {
+            true => Action::None,
+            false => Action::Switch(project, target),
+        }
+    }
+
+    /// A branch was switched to, or git would not: say which.
+    pub fn switched(&mut self, project: &Project, target: &Target, done: Result<()>) {
+        let (name, branch): (&str, &str) = (&project.name, target.name());
+        match done {
+            Ok(()) => {
+                self.toast.info(format!("{name}: on {branch} now"));
+                self.log.info(format!("{name}: switched to {branch}"));
+            }
+            Err(e) => {
+                self.toast.error(format!("{name}: not switched to {branch} (L: the log says why)"));
+                self.log.error(format!("{name}: {e:#}"));
+            }
+        }
+    }
+
     /// Put what a closer look found up, or say why there is nothing.
     pub fn show(&mut self, looked: Result<Page>) {
         match looked {
@@ -727,6 +836,9 @@ impl<'a> App<'a> {
         if self.groups.is_some() {
             return self.groups_key(key);
         }
+        if self.branches.is_some() {
+            return self.branches_key(key);
+        }
         if self.dialog.is_some() {
             return self.dialog_key(key);
         }
@@ -775,6 +887,7 @@ impl<'a> App<'a> {
                 self.log_scroll.follow();
             }
             KeyCode::Char('?') | KeyCode::F(1) => self.help = Some(Scroll::new()),
+            KeyCode::Char('b') => return self.list_branches(),
             KeyCode::Char('e') => self.edit_selected(),
             KeyCode::Char('A') => self.add_project(),
             KeyCode::Char('G') => {
@@ -2492,6 +2605,46 @@ mod tests {
         _ = press(&mut app, KeyCode::Backspace);
         let Action::Fetch(_) = press(&mut app, KeyCode::Char('U')) else { panic!("no fetch before the pull") };
         assert_eq!(app.pending.as_ref().unwrap().want, Want::ARRIVE);
+    }
+
+    #[test]
+    fn a_branch_is_switched_to_from_the_list_of_them() {
+        let config = fake::config();
+        let state = State::default();
+        let mut app = App::new(&config, fake::survey(&config), &state);
+        let Action::Branches(project) = press(&mut app, KeyCode::Char('b')) else { panic!("no branches asked for") };
+        assert_eq!(project.name, "gamma");
+        let branch = |name: &str, current: bool, only_on: Option<&str>| Listed {
+            name: name.to_string(),
+            current,
+            only_on: only_on.map(str::to_string),
+            upstream: None,
+            track: String::new(),
+            committed: 0,
+            subject: String::new(),
+        };
+        let listed = || Ok(vec![branch("master", true, None), branch("topic", false, None), branch("theirs", false, Some("origin"))]);
+        app.show_branches(project, listed());
+        assert_eq!(press(&mut app, KeyCode::Enter), Action::None, "the one checked out");
+        assert!(app.branches.is_none() && app.toast.get().unwrap().1.contains("master is the one checked out"));
+
+        app.show_branches(project, listed());
+        _ = press(&mut app, KeyCode::Down);
+        assert_eq!(press(&mut app, KeyCode::Enter), Action::Switch(project, Target::Local("topic".to_string())));
+        app.show_branches(project, listed());
+        _ = press(&mut app, KeyCode::End);
+        assert_eq!(press(&mut app, KeyCode::Enter), Action::Switch(project, Target::Tracking { name: "theirs".to_string(), remote: "origin".to_string() }));
+
+        // a new one: n, its name, Enter
+        app.show_branches(project, listed());
+        _ = press(&mut app, KeyCode::Char('n'));
+        type_in(&mut app, "next");
+        assert_eq!(press(&mut app, KeyCode::Enter), Action::Switch(project, Target::New("next".to_string())));
+
+        // a project that is not on this machine has none
+        _ = press(&mut app, KeyCode::End);
+        assert_eq!(on(&app), "epsilon");
+        assert_eq!(press(&mut app, KeyCode::Char('b')), Action::None);
     }
 
     #[test]

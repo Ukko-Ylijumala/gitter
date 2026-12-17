@@ -23,6 +23,7 @@ use strum::IntoEnumIterator;
 use super::app::{App, Col, Dialog, Diverged, Errand, Row, columns};
 use crate::{
     config::{Project, Role},
+    branch::Listed,
     inventory::{Checkout, Place, RemoteInfo},
     look::{Mark, Page},
     paths::abbreviate_home,
@@ -59,6 +60,7 @@ static MIRROR_MARK: &str = " m";
 /// How many of the paths changed the pane lists; the rest are in the list `t` puts up.
 const CHANGES_SHOWN: usize = 8;
 static CHANGES_KEYS: &str = "↑ ↓ scroll · Esc closes";
+static BRANCHES_KEYS: &str = "↑ ↓ choose · Enter switch to it · n a new one, from here · Esc closes";
 static GROUPS_KEYS: &str = "↑ ↓ choose · n new · r rename · x remove, when empty · Ctrl-↑ Ctrl-↓ move · Esc closes";
 static PAGE_KEYS: &str = "↑ ↓ PgUp PgDn scroll · ← → sideways · Esc closes";
 /// Before a remote's URL, on the line under its name.
@@ -145,6 +147,8 @@ static HELP: &str = "\
  P               push every project listed everywhere: before leaving this machine
  c               clone the project, when it is not on this machine: from the url the configuration has for it
  C               clone every project listed that is not here
+ b               the project's branches, its own and those only a remote has: Enter switches to one, n makes a
+                   new one. What git would write over stays, and the branch with it
  e               the project's name, its group, whether it is hidden, and its remotes, to be changed: in the
                    configuration file, and the remotes in its repository too
  A               add a project: a directory here that is in a repository, or the URL of one to clone
@@ -228,6 +232,14 @@ pub fn draw(frame: &mut Frame, app: &mut App, now: SystemTime) {
     }
     if let Some(adding) = &app.adding {
         frame.render_widget(&adding.form, frame.area());
+    }
+    if let Some(list) = &app.branches {
+        let title: String = format!("{}: branches", list.project.name);
+        let popup = HelpPopup::new(branches_text(&list.listed, list.at, now)).title(title).style(Color::Yellow).footer(BRANCHES_KEYS);
+        frame.render_widget(popup, frame.area());
+        if let Some(editor) = &list.naming {
+            frame.render_widget(InputDialog::new("a new branch, from what is checked out", "its name:", editor).hint("Enter makes it, Esc not now"), frame.area());
+        }
     }
     if let Some(list) = &app.groups {
         let popup = HelpPopup::new(groups_text(&app.group_names(), list.on.as_deref())).title("groups").style(Color::Yellow).footer(GROUPS_KEYS);
@@ -571,6 +583,37 @@ fn change_line(change: &Change) -> Line<'static> {
         Span::styled(change.unstaged.to_string(), BAD),
         Span::raw(format!(" {}", change.paths())),
     ])
+}
+
+/// The branches to choose from, the cursor on the one `at`: the one checked out starred, what only a remote has faint.
+fn branches_text(listed: &[Listed], at: usize, now: SystemTime) -> Text<'static> {
+    if listed.is_empty() {
+        return Text::from(Line::styled("  no branches yet: n makes one", DIM));
+    }
+    let wide = |of: fn(&Listed) -> String| listed.iter().map(|branch| of(branch).chars().count()).max().unwrap_or(0);
+    let follows = |branch: &Listed| match (&branch.only_on, &branch.upstream) {
+        (Some(remote), _) => format!("only on {remote}"),
+        (None, Some(upstream)) => format!("{upstream} {}", branch.track).trim_end().to_string(),
+        (None, None) => "follows nothing".to_string(),
+    };
+    let (name_w, follows_w): (usize, usize) = (wide(|branch| branch.name.clone()), wide(follows));
+    let line = |(i, branch): (usize, &Listed)| {
+        let style: Style = match (i == at, branch.only_on.is_some()) {
+            (true, _) => BOLD,
+            (false, true) => DIM,
+            (false, false) => Style::new(),
+        };
+        let (cursor, head): (&str, &str) = (if i == at { CURSOR_MARK } else { "  " }, if branch.current { "* " } else { "  " });
+        Line::from(vec![
+            Span::raw(cursor),
+            Span::styled(head, GOOD),
+            Span::styled(format!("{:<name_w$}  ", branch.name), style),
+            Span::styled(format!("{:<follows_w$}  ", follows(branch)), DIM),
+            Span::styled(format!("{}  ", ago(branch.committed(), now)), DIM),
+            Span::styled(branch.subject.clone(), DIM),
+        ])
+    };
+    Text::from(listed.iter().enumerate().map(line).collect::<Vec<Line>>())
 }
 
 /// The groups in the order they are listed in, each with how many projects it has; `on` is the cursor's.
@@ -989,6 +1032,36 @@ mod tests {
             assert!(screen.iter().any(|line| line.contains(label) && line.contains(value)), "{label} {value}: {screen:#?}");
         }
         assert!(line_with(&screen, "taken away").contains("A remote whose name is taken away is removed."));
+    }
+
+    #[test]
+    fn the_branches_are_listed_with_what_each_follows() {
+        let config = fake::config();
+        let state = State::default();
+        let mut app = App::new(&config, fake::survey(&config), &state);
+        let branch = |name: &str, current: bool, only_on: Option<&str>, upstream: Option<&str>, track: &str| Listed {
+            name: name.to_string(),
+            current,
+            only_on: only_on.map(str::to_string),
+            upstream: upstream.map(str::to_string),
+            track: track.to_string(),
+            committed: 0,
+            subject: format!("the last of {name}"),
+        };
+        let listed = vec![
+            branch("master", true, None, Some("origin/master"), "[behind 4]"),
+            branch("topic", false, None, None, ""),
+            branch("theirs", false, Some("origin"), None, ""),
+        ];
+        app.show_branches(&config.projects[0], Ok(listed));
+        let screen = render(&mut app, 130, 20);
+        assert!(screen.iter().any(|line| line.contains(": branches ─")), "{screen:#?}");
+        assert!(line_with(&screen, "* master").contains("▸ * master  origin/master [behind 4]  "), "{screen:#?}");
+        assert!(line_with(&screen, "topic ").contains("    topic   follows nothing "), "{screen:#?}");
+        assert!(line_with(&screen, "theirs").contains("    theirs  only on origin "), "{screen:#?}");
+        assert!(line_with(&screen, "theirs").trim_end().contains("the last of theirs"));
+        press(&mut app, KeyCode::Char('n'));
+        assert!(render(&mut app, 130, 20).iter().any(|line| line.contains("a new branch, from what is checked out")));
     }
 
     #[test]

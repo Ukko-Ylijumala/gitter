@@ -12,6 +12,7 @@ and `scan` writes entries for the file from the repositories it finds.
 
 pub mod args;
 pub mod askpass;
+pub mod branch;
 pub mod config;
 pub mod edit;
 pub mod fetch;

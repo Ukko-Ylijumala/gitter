@@ -34,6 +34,7 @@ use self::{
 };
 use crate::{
     askpass::AskServer,
+    branch,
     config::Config,
     edit::{Change, RemoteStep},
     paths::RunDir,
@@ -195,6 +196,11 @@ pub fn run(base: &Config, state: &State, state_error: Option<String>, no_prompt:
                             outdated = true;
                         }
                         Action::Look(look) => app.show(look.page()),
+                        Action::Branches(project) => app.show_branches(project, branch::list(&project.path)),
+                        Action::Switch(project, target) => {
+                            app.switched(project, &target, branch::switch(&project.path, &target));
+                            outdated = true;
+                        }
                         Action::Edit(change) => {
                             let made: Result<()> = change.make(base).map(|new| {
                                 // kept like the one laid over it: what is read while it is current points into it
