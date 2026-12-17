@@ -202,6 +202,16 @@ pub fn run(base: &Config, state: &State, state_error: Option<String>, no_prompt:
                             app.switched(project, &target, branch::switch(&project.path, &target));
                             outdated = true;
                         }
+                        Action::Prune(project, names, force) => {
+                            let deleted = |name: String| {
+                                let done: Result<()> = branch::delete(&project.path, &name, force);
+                                (name, done)
+                            };
+                            app.pruned(project, names.into_iter().map(deleted).collect());
+                            // the ones that are left, the cursor on the one checked out
+                            app.show_branches(project, branch::list(&project.path));
+                            outdated = true;
+                        }
                         Action::Tags(project) => {
                             // what its remotes have of them is asked for at once
                             let asks = app.show_tags(project, tag::list(&project.path));

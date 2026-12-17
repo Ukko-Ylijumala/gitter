@@ -115,6 +115,8 @@ pub enum Action<'a> {
     Branches(&'a Project),
     /// Check a branch out there; how that went is [said](App::switched).
     Switch(&'a Project, Target),
+    /// Delete these branches there, with the commits only they have or not; how that went is [said](App::pruned).
+    Prune(&'a Project, Vec<String>, bool),
     /// List the tags of a project's repository, to be [put up](App::show_tags).
     Tags(&'a Project),
 }
@@ -178,6 +180,8 @@ pub struct BranchList<'a> {
     pub at: usize,
     /// The name of a new one, while it is typed.
     pub naming: Option<LineEditor>,
+    /// The branches to be deleted once that is agreed to, and whether with the commits only they have.
+    pub removing: Option<(Vec<String>, bool)>,
 }
 
 /// The tags of a project, and which of them the remotes that were asked have.
@@ -902,7 +906,7 @@ impl<'a> App<'a> {
         match listed {
             Ok(listed) => {
                 let at: usize = listed.iter().position(|branch| branch.current).unwrap_or(0);
-                self.branches = Some(BranchList { project, listed, at, naming: None });
+                self.branches = Some(BranchList { project, listed, at, naming: None, removing: None });
             }
             Err(e) => {
                 self.toast.error("the branches could not be listed (L: the log says why)");
@@ -929,9 +933,29 @@ impl<'a> App<'a> {
             }
             return Action::None;
         }
+        // the list stays up, to be read again when they are gone
+        if let Some((names, force)) = list.removing.take() {
+            let project: &'a Project = list.project;
+            self.branches = Some(list);
+            return match key.code {
+                KeyCode::Enter | KeyCode::Char('y') if !self.busy() => Action::Prune(project, names, force),
+                _ => Action::None,
+            };
+        }
         let last: usize = list.listed.len().saturating_sub(1);
+        let name: &str = &list.project.name;
         match key.code {
             KeyCode::Esc | KeyCode::Char('q' | 'b') => return Action::None,
+            KeyCode::Char('d' | 'D') => match list.listed.get(list.at) {
+                Some(branch) if branch.current => self.toast.info(format!("{name}: {} is the one checked out, and stays", branch.name)),
+                Some(branch) if branch.only_on.is_some() => self.toast.info(format!("{name}: {} is a remote's, there is none here to delete", branch.name)),
+                Some(branch) => list.removing = Some((vec![branch.name.clone()], key.code == KeyCode::Char('D'))),
+                None => {}
+            },
+            KeyCode::Char('x') => match list.listed.iter().filter(|branch| branch.spent()).map(|branch| branch.name.clone()).collect::<Vec<String>>() {
+                spent if spent.is_empty() => self.toast.info(format!("{name}: no branch whose remote branch is gone, or that follows nothing and is merged")),
+                spent => list.removing = Some((spent, false)),
+            },
             KeyCode::Up | KeyCode::Char('k') => list.at = list.at.saturating_sub(1),
             KeyCode::Down | KeyCode::Char('j') => list.at = (list.at + 1).min(last),
             KeyCode::Home => list.at = 0,
@@ -971,6 +995,29 @@ impl<'a> App<'a> {
                 self.toast.error(format!("{name}: not switched to {branch} (L: the log says why)"));
                 self.log.error(format!("{name}: {e:#}"));
             }
+        }
+    }
+
+    /// Branches of `project` were deleted, or git would not: say which.
+    pub fn pruned(&mut self, project: &Project, done: Vec<(String, Result<()>)>) {
+        let name: &str = &project.name;
+        let (mut gone, mut kept): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
+        for (branch, done) in done {
+            match done {
+                Ok(()) => {
+                    self.log.info(format!("{name}: branch {branch} deleted"));
+                    gone.push(branch);
+                }
+                Err(e) => {
+                    self.log.error(format!("{name}: branch {branch} not deleted: {e:#}"));
+                    kept.push(branch);
+                }
+            }
+        }
+        match (gone.is_empty(), kept.is_empty()) {
+            (_, true) => self.toast.info(format!("{name}: deleted {}", gone.join(", "))),
+            (true, false) => self.toast.error(format!("{name}: {} not deleted: D deletes one with commits only it has (L: the log says why)", kept.join(", "))),
+            (false, false) => self.toast.warn(format!("{name}: deleted {}; {} left, with commits only they have (L: the log)", gone.join(", "), kept.join(", "))),
         }
     }
 
@@ -2838,6 +2885,7 @@ mod tests {
             track: String::new(),
             committed: 0,
             subject: String::new(),
+            merged: false,
         };
         let listed = || Ok(vec![branch("master", true, None), branch("topic", false, None), branch("theirs", false, Some("origin"))]);
         app.show_branches(project, listed());
@@ -2856,6 +2904,37 @@ mod tests {
         _ = press(&mut app, KeyCode::Char('n'));
         type_in(&mut app, "next");
         assert_eq!(press(&mut app, KeyCode::Enter), Action::Switch(project, Target::New("next".to_string())));
+
+        // one that is done with is deleted when that is agreed to; one with commits of its own only by D
+        app.show_branches(project, listed());
+        assert_eq!(press(&mut app, KeyCode::Char('d')), Action::None);
+        assert!(app.branches.as_ref().unwrap().removing.is_none() && app.toast.get().unwrap().1.contains("is the one checked out"));
+        _ = press(&mut app, KeyCode::Down);
+        _ = press(&mut app, KeyCode::Char('d'));
+        assert_eq!(app.branches.as_ref().unwrap().removing, Some((vec!["topic".to_string()], false)));
+        assert_eq!(press(&mut app, KeyCode::Esc), Action::None);
+        assert!(app.branches.as_ref().is_some_and(|list| list.removing.is_none()), "not now, and the list stays");
+        _ = press(&mut app, KeyCode::Char('D'));
+        assert_eq!(press(&mut app, KeyCode::Enter), Action::Prune(project, vec!["topic".to_string()], true));
+        _ = press(&mut app, KeyCode::End);
+        assert_eq!(press(&mut app, KeyCode::Char('d')), Action::None);
+        assert!(app.toast.get().unwrap().1.contains("is a remote's"));
+
+        // x is every branch that is done with: what it follows gone, or following nothing and merged
+        assert_eq!(press(&mut app, KeyCode::Char('x')), Action::None);
+        assert!(app.toast.get().unwrap().1.contains("no branch whose remote branch is gone"));
+        let spent = vec![
+            branch("master", true, None),
+            Listed { merged: true, ..branch("topic", false, None) },
+            Listed { upstream: Some("origin/sent".to_string()), track: "[gone]".to_string(), ..branch("sent", false, None) },
+            Listed { upstream: Some("origin/live".to_string()), merged: true, ..branch("live", false, None) },
+        ];
+        app.show_branches(project, Ok(spent));
+        _ = press(&mut app, KeyCode::Char('x'));
+        assert_eq!(press(&mut app, KeyCode::Enter), Action::Prune(project, vec!["topic".to_string(), "sent".to_string()], false));
+        app.pruned(project, vec![("topic".to_string(), Ok(())), ("sent".to_string(), Err(anyhow::anyhow!("not fully merged")))]);
+        assert!(app.toast.get().unwrap().1.contains("deleted topic; sent left"));
+        assert_eq!(press(&mut app, KeyCode::Esc), Action::None);
 
         // a project that is not on this machine has none
         _ = press(&mut app, KeyCode::End);

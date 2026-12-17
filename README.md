@@ -124,7 +124,7 @@ read again every half a minute, and on `r`.
 | `C` | clone every project listed that is not on this machine |
 | `T` | the project's tags, and which of them each remote has, asked of the remotes then: `p` pushes the ones a remote lacks, once that is agreed to |
 | `R` | where the remotes of the project's repository are not the ones the configuration has URLs for: `c` writes the repository's into the configuration, `r` gives the repository what the configuration has and it lacks (nothing is removed from it) |
-| `b` | the project's branches, its own and those only a remote has: Enter switches to one, `n` makes a new one from what is checked out |
+| `b` | the project's branches, its own and those only a remote has: Enter switches to one, `n` makes a new one from what is checked out, `d` deletes one (`D` also one with commits only it has), `x` every one that is done with: what it follows is gone from its remote, or it follows nothing and is merged |
 | `e` | change the project: its name, its group, whether it is hidden, its remotes (in its repository too, if it is on this machine) |
 | `A` | add a project: from a directory here that is in a repository, or from the URL of one to clone |
 | `G` | the groups: `n` a new one, `r` another name, `Ctrl-↑` `Ctrl-↓` up and down a place, `x` an empty one removed |

@@ -64,7 +64,8 @@ const CHANGES_SHOWN: usize = 8;
 /// How wide what says which side has a remote is: `only in the configuration`.
 const LOCATION_W: usize = 25;
 static CHANGES_KEYS: &str = "↑ ↓ scroll · Esc closes";
-static BRANCHES_KEYS: &str = "↑ ↓ choose · Enter switch to it · n a new one, from here · Esc closes";
+static BRANCHES_KEYS: &str = "↑ ↓ choose · Enter switch to it · n a new one, from here · d delete it · x all that are done with · Esc closes";
+static GO_KEYS: &str = "Enter go · Esc not now";
 static TAGS_KEYS: &str = "↑ ↓ scroll · c ask the remotes again · p push what they lack · Esc closes";
 static DRIFT_KEYS: &str = "c the configuration takes what the repository has · r the repository is given what the configuration has · Esc neither";
 static GROUPS_KEYS: &str = "↑ ↓ choose · n new · r rename · x remove, when empty · Ctrl-↑ Ctrl-↓ move · Esc closes";
@@ -158,7 +159,10 @@ static HELP: &str = "\
  R               where the remotes of the project's repository are not the ones the configuration has URLs
                    for: the configuration takes the repository's, or the repository is given what it lacks
  b               the project's branches, its own and those only a remote has: Enter switches to one, n makes a
-                   new one. What git would write over stays, and the branch with it
+                   new one. What git would write over stays, and the branch with it. d deletes the one under
+                   the cursor, as far as git will: D also one with commits only it has. x deletes every one
+                   that is done with: what it follows is gone from its remote, or it follows nothing and is
+                   merged into the one checked out
  e               the project's name, its group, whether it is hidden, and its remotes, to be changed: in the
                    configuration file, and the remotes in its repository too
  A               add a project: a directory here that is in a repository, or the URL of one to clone
@@ -245,7 +249,12 @@ pub fn draw(frame: &mut Frame, app: &mut App, now: SystemTime) {
     }
     if let Some(list) = &app.branches {
         let title: String = format!("{}: branches", list.project.name);
-        let popup = HelpPopup::new(branches_text(&list.listed, list.at, now)).title(title).style(Color::Yellow).footer(BRANCHES_KEYS);
+        let footer: String = match &list.removing {
+            Some((names, true)) => format!("delete {}, and the commits only it has?  {GO_KEYS}", names.join(", ")),
+            Some((names, false)) => format!("delete {}?  {GO_KEYS}", names.join(", ")),
+            None => BRANCHES_KEYS.to_string(),
+        };
+        let popup = HelpPopup::new(branches_text(&list.listed, list.at, now)).title(title).style(Color::Yellow).footer(footer);
         frame.render_widget(popup, frame.area());
         if let Some(editor) = &list.naming {
             frame.render_widget(InputDialog::new("a new branch, from what is checked out", "its name:", editor).hint("Enter makes it, Esc not now"), frame.area());
@@ -617,6 +626,7 @@ fn branches_text(listed: &[Listed], at: usize, now: SystemTime) -> Text<'static>
     let follows = |branch: &Listed| match (&branch.only_on, &branch.upstream) {
         (Some(remote), _) => format!("only on {remote}"),
         (None, Some(upstream)) => format!("{upstream} {}", branch.track).trim_end().to_string(),
+        (None, None) if branch.merged && !branch.current => "follows nothing, merged".to_string(),
         (None, None) => "follows nothing".to_string(),
     };
     let (name_w, follows_w): (usize, usize) = (wide(|branch| branch.name.clone()), wide(follows));
@@ -1144,6 +1154,7 @@ mod tests {
             track: track.to_string(),
             committed: 0,
             subject: format!("the last of {name}"),
+            merged: false,
         };
         let listed = vec![
             branch("master", true, None, Some("origin/master"), "[behind 4]"),
@@ -1157,6 +1168,10 @@ mod tests {
         assert!(line_with(&screen, "topic ").contains("    topic   follows nothing "), "{screen:#?}");
         assert!(line_with(&screen, "theirs").contains("    theirs  only on origin "), "{screen:#?}");
         assert!(line_with(&screen, "theirs").trim_end().contains("the last of theirs"));
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Char('D'));
+        assert!(render(&mut app, 130, 20).iter().any(|line| line.contains("delete topic, and the commits only it has?  Enter go")));
+        press(&mut app, KeyCode::Esc);
         press(&mut app, KeyCode::Char('n'));
         assert!(render(&mut app, 130, 20).iter().any(|line| line.contains("a new branch, from what is checked out")));
     }
