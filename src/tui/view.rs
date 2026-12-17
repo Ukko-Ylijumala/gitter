@@ -34,6 +34,8 @@ use crate::{
 /* ===== consts ============================================================== */
 
 static APP: &str = "gitter";
+/// Beside the name, at the top: which gitter this is.
+static VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 /// Cells between two columns of the table.
 const GAP: u16 = 2;
 /// The narrowest the pane beside the table may be; narrower, it goes below.
@@ -102,10 +104,8 @@ static HELP: &str = "\
  PgUp PgDn       a page
  Home End        the first, the last
 
- /               filter; Enter keeps it, Esc drops it
-                   a word: in the name, group, branch or path
-                   is:dirty  is:attention  is:ahead  is:behind
-                   is:diverged  is:lagging  is:missing  is:clean
+ /               filter; Enter keeps it, Esc drops it. A word: in the name, group, branch or path
+                   is:dirty  is:attention  is:ahead  is:behind  is:diverged  is:lagging  is:missing  is:clean
                    g:GROUP  h:HOST  b:BRANCH
  s               sort by the column; again turns it round
  S               the order of the configuration
@@ -113,27 +113,19 @@ static HELP: &str = "\
  g               under the groups, or not
  a               hidden and skipped projects too
  d  Enter        the project's pane
- t               what has changed in the project's work tree, a
-                   path a line as git status --short has them
+ t               what has changed in the project's work tree, a path a line as git status --short has them
  r               look at the repositories again
- f               fetch the project's remotes; on a host's column
-                   only its remote there
+ f               fetch the project's remotes; on a host's column only its remote there
  F               fetch every remote of every project listed
- y               sync the project: fetch, fast-forward what is
-                   behind, push what is ahead; on a host's column
+ y               sync the project: fetch, fast-forward what is behind, push what is ahead; on a host's column
                    with its remote there only
- Y               sync every project listed; mirrors are not pushed
-                   to, nor projects that are held
- p               push the project everywhere, its mirrors too; on
-                   a host's column to its remote there
- P               push every project listed everywhere: before
-                   leaving this machine
- c               clone the project, when it is not on this machine:
-                   from the url the configuration has for it
+ Y               sync every project listed; mirrors are not pushed to, nor projects that are held
+ p               push the project everywhere, its mirrors too; on a host's column to its remote there
+ P               push every project listed everywhere: before leaving this machine
+ c               clone the project, when it is not on this machine: from the url the configuration has for it
  C               clone every project listed that is not here
  H               hold the project, or let it go
- m               on a host's column: the remote there synced with,
-                   a mirror, ignored
+ m               on a host's column: the remote there synced with, a mirror, ignored
  X               call what is under way off
  L               the log; PgUp PgDn move it while it is open
  ?  F1           this help
@@ -150,24 +142,26 @@ static HELP: &str = "\
  · ⟳ ✗           the remote's fetch waits, runs, failed
  ⊘ ✗ on a host   it was not reached; it lets nobody in
 
- All of it as of the last fetch of each remote. A host is asked
- once whether it is there before any of its remotes is; ssh asks
- for a key's passphrase once, and the key stays in the agent.
+ All of it as of the last fetch of each remote. A host is asked once whether it is there before any of its
+ remotes is; ssh asks for a key's passphrase once, and the key stays in the agent.
 
- A sync shows what it would do before it does any of it. Nothing
- is forced: a branch that has diverged is left until a rebase or
- a merge is chosen for it, and one that ends in conflicts is put
- back as it was. What H and m toggle is kept in the state file;
- the configuration file is not written to.";
+ A sync shows what it would do before it does any of it. Nothing is forced: a branch that has diverged is left
+ until a rebase or a merge is chosen for it, and one that ends in conflicts is put back as it was. What H and m
+ toggle is kept in the state file; the configuration file is not written to.";
 
 /* ===== the frame =========================================================== */
 
 /// One frame of the main view, as of `now`.
 pub fn draw(frame: &mut Frame, app: &mut App, now: SystemTime) {
     let filter_rows: u16 = u16::from(app.filter.bar().is_shown());
-    let [top, body, filter, bottom] =
-        Layout::vertical([Constraint::Length(1), Constraint::Fill(1), Constraint::Length(filter_rows), Constraint::Length(1)])
-            .areas(frame.area());
+    let [top, body, filter, status, keys] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Fill(1),
+        Constraint::Length(filter_rows),
+        Constraint::Length(1),
+        Constraint::Length(1),
+    ])
+    .areas(frame.area());
 
     frame.render_widget(header(app), top);
     let body: Rect = match app.log_open && body.height >= LOG_H + LOG_MIN_ABOVE {
@@ -184,7 +178,8 @@ pub fn draw(frame: &mut Frame, app: &mut App, now: SystemTime) {
         let (listed, all, _) = app.counts();
         frame.render_widget(app.filter.bar().count(listed, all), filter);
     }
-    frame.render_widget(status_bar(app, now), bottom);
+    frame.render_widget(status_bar(app, now), status);
+    frame.render_widget(StatusBar::new().hints(KeyHints::new(HINTS)), keys);
 
     if let Some(scroll) = &mut app.help {
         frame.render_stateful_widget(HelpPopup::new(HELP).style(Color::Cyan), frame.area(), scroll);
@@ -318,10 +313,11 @@ fn header(app: &App) -> Line<'static> {
     if !app.hidden && app.unlisted() > 0 {
         parts.push(format!("{} hidden", app.unlisted()));
     }
-    Line::from(vec![pill(APP, BADGE), Span::raw(" "), Span::raw(parts.join(" · "))])
+    Line::from(vec![pill(APP, BADGE), Span::raw(" "), Span::styled(VERSION, DIM), Span::raw("  "), Span::raw(parts.join(" · "))])
 }
 
-/// The bottom line: the last word, the keys, how old what is shown is.
+/// The line above the keys: the last word, and how old what is shown is. A line
+/// of its own, so that the keys stay where they are whatever it says.
 fn status_bar<'a>(app: &'a App, now: SystemTime) -> StatusBar<'a> {
     let left: Line = match (app.sweeping, app.toast.line(), app.reading) {
         (true, _, _) if app.syncing && app.tally.jobs == 0 => Line::from(pill("syncing", BUSY)),
@@ -338,7 +334,7 @@ fn status_bar<'a>(app: &'a App, now: SystemTime) -> StatusBar<'a> {
         (false, None, false) => Line::default(),
     };
     let right: Line = Line::from(Span::styled(format!("read {} ", ago(app.survey.taken, now)), DIM));
-    StatusBar::new().left(left).hints(KeyHints::new(HINTS)).right(right)
+    StatusBar::new().left(left).right(right)
 }
 
 /* ===== the table and the pane ============================================== */
@@ -684,7 +680,7 @@ mod tests {
         let state = State::default();
         let mut app = App::new(&config, fake::survey(&config), &state);
         let screen = render(&mut app, 130, 20);
-        assert_eq!(screen[0].trim_end(), " gitter  4 projects · 2 need attention · 1 hidden");
+        assert_eq!(screen[0].trim_end(), format!(" gitter  {VERSION}  4 projects · 2 need attention · 1 hidden"));
         let table: Vec<&str> = screen[2..9].iter().map(|line| line.split("││").next().unwrap().trim_end()).collect();
         assert_eq!(
             table,
@@ -705,7 +701,9 @@ mod tests {
         assert!(line_with(&screen, "git@").contains("git@git.example.org:alice/project.git"));
         assert!(line_with(&screen, "* master").contains("* master  origin ↓4"));
         assert!(line_with(&screen, "topic").contains("  topic   origin ↑2↓1"));
-        assert!(screen[19].contains("? help") && screen[19].trim_end().ends_with("read just now"), "{}", screen[19]);
+        // what it is doing and how old it is above the keys, which stay where they are
+        assert!(screen[18].trim_end().ends_with("read just now"), "{}", screen[18]);
+        assert!(screen[19].starts_with(" ? help") && !screen[19].contains("read"), "{}", screen[19]);
     }
 
     #[test]
@@ -716,7 +714,7 @@ mod tests {
         let narrow = render(&mut app, 70, 30);
         assert!(narrow[1].starts_with("┌ projects ") && narrow[1].trim_end().ends_with('┐'));
         let pane: usize = narrow.iter().position(|line| line.starts_with("┌ gamma ")).expect("the pane");
-        assert_eq!(pane, 30 - 1 - usize::from(DETAIL_H));
+        assert_eq!(pane, 30 - 2 - usize::from(DETAIL_H));
 
         let low = render(&mut app, 70, 12);
         assert!(!low.iter().any(|line| line.contains("┌ gamma ")), "{low:#?}");
@@ -735,7 +733,7 @@ mod tests {
         for _ in 0..5 {
             press(&mut app, KeyCode::Right);
         }
-        let screen = render(&mut app, 130, 20);
+        let screen = render(&mut app, 130, 21);
         assert!(line_with(&screen, "backup  work").contains("▸ backup  work   mirror"));
         assert!(line_with(&screen, "origin  forge").contains("  origin  forge  sync"));
         assert!(line_with(&screen, "* main").contains("* main  origin ok  backup ↑3 m"));
@@ -777,8 +775,8 @@ mod tests {
             press(&mut app, KeyCode::Char(c));
         }
         let screen = render(&mut app, 130, 14);
-        assert_eq!(screen[0].trim_end(), " gitter  1 of 4 projects · 2 need attention · 1 hidden");
-        assert!(screen[12].starts_with("filter > is:dirty") && screen[12].trim_end().ends_with("1 of 4"), "{}", screen[12]);
+        assert_eq!(screen[0].trim_end(), format!(" gitter  {VERSION}  1 of 4 projects · 2 need attention · 1 hidden"));
+        assert!(screen[11].starts_with("filter > is:dirty") && screen[11].trim_end().ends_with("1 of 4"), "{}", screen[11]);
         assert!(screen[1].contains("┌ beta ─"));
 
         for c in "xx".chars() {
@@ -813,7 +811,7 @@ mod tests {
         assert!(alpha.contains("⟳ ok") && alpha.contains("· ↑3 m"), "{alpha}");
         assert!(line_with(&screen, "│beta").contains("✗ ↑1"));
         assert!(line_with(&screen, "│gamma").contains("↓4"));
-        assert!(screen[33].starts_with(" fetching 2/4 "), "{}", screen[33]);
+        assert!(screen[32].starts_with(" fetching 2/4 "), "{}", screen[32]);
         assert!(line_with(&screen, "┌ log").starts_with("┌ log "));
         assert!(line_with(&screen, "bad object").contains("ERROR: beta/origin: fetch failed: bad object"));
         // the pane of the cursor's project says why its remote was not asked
@@ -846,13 +844,13 @@ mod tests {
         let state = State::default();
         let mut app = App::new(&config, fake::survey(&config), &state);
         press(&mut app, KeyCode::Char('?'));
-        let screen = render(&mut app, 130, 40);
+        let screen = render(&mut app, 130, 30);
         assert!(line_with(&screen, "keys").contains("┌ keys "));
         assert!(line_with(&screen, "sync the project").contains(" y  "));
         // longer than the screen: the rest is a page down
         assert!(!screen.iter().any(|line| line.contains("never merged")));
         press(&mut app, KeyCode::PageDown);
-        let screen = render(&mut app, 130, 40);
+        let screen = render(&mut app, 130, 30);
         assert!(line_with(&screen, "never merged").contains("a mirror: pushed to, never merged from"));
     }
 
@@ -909,7 +907,7 @@ mod tests {
         app.sweep_event(clone(JobState::Running));
         let screen = render(&mut app, 130, 20);
         assert!(line_with(&screen, "│epsilon").contains("⟳ being cloned"), "{screen:#?}");
-        assert!(screen[19].starts_with(" cloning 0/1 "), "{}", screen[19]);
+        assert!(screen[18].starts_with(" cloning 0/1 "), "{}", screen[18]);
         app.sweep_event(clone(JobState::Failed("no such repository".to_string())));
         let screen = render(&mut app, 130, 20);
         assert!(line_with(&screen, "│epsilon").contains("✗ not cloned here"), "{screen:#?}");

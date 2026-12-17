@@ -73,7 +73,7 @@ url = { origin = "git@example.com:alice/baz.git", work = "git@git.example.org:te
 cell where the branch checked out stands against the remote there.
 
 ```
- gitter  4 projects · 2 need attention · 1 hidden
+ gitter  v0.1.8  4 projects · 2 need attention · 1 hidden
 ┌ projects ────────────────────────────────────────────────────────────────┐┌ gamma ──────────────────────┐
 │project    branch    local            forge    work    fetched    commit  ││path    ~/src/gamma          │
 │gamma      master    +1 br            -        ↓4      1 h ago    9 d ago ││branch  master               │
@@ -83,7 +83,8 @@ cell where the branch checked out stands against the remote there.
 │── libs ──                                                                ││                             │
 │epsilon    -         not cloned here  -        -       -          -       ││remotes                      │
 └──────────────────────────────────────────────────────────────────────────┘└─────────────────────────────┘
- ? help  q quit  / filter  s sort  ! attention  g groups  a hidden  d detail  r reread      read just now
+                                                                                           read just now
+ ? help  q quit  / filter  y sync  f fetch  p push  c clone  s sort  L log  ! attention  g groups  d detail
 ```
 
 The pane beside the table is the project the cursor is on: its remotes,
