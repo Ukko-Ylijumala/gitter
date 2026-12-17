@@ -77,6 +77,7 @@ ssh's questions are never put to the user: a host that needs a
 passphrase is locked.
 */
 pub fn run(base: &Config, state: &State, state_error: Option<String>, no_prompt: bool) -> Result<()> {
+    let mut base: &Config = base;
     let config: &Config = laid(base, state);
     let survey = Survey::take(config, true);
     let waker = Waker::new();
@@ -177,6 +178,16 @@ pub fn run(base: &Config, state: &State, state_error: Option<String>, no_prompt:
                             outdated = true;
                         }
                         Action::Look(look) => app.show(look.page()),
+                        Action::Edit(change) => {
+                            let made: Result<()> = change.make(base).map(|new| {
+                                // kept like the one laid over it: what is read while it is current points into it
+                                base = Box::leak(Box::new(new));
+                                app.base = base;
+                                app.config = laid(base, state);
+                                outdated = true;
+                            });
+                            app.edited(&change, made);
+                        }
                         Action::None => {}
                     }
                 }

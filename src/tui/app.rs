@@ -27,6 +27,7 @@ use super::query;
 use crate::{
     askpass::Question,
     config::{Config, OnDiverged, Project, Role},
+    edit::Change,
     inventory::{self, Checkout, Place, RemoteInfo, role_of},
     look::{Look, Page, What},
     report::{Report, Survey, against},
@@ -84,6 +85,8 @@ pub enum Action<'a> {
     Reconfigure,
     /// Take a closer look at a project, to be [shown](App::show).
     Look(Look<'a>),
+    /// Change the configuration files; how that went is [said](App::edited).
+    Edit(Change),
 }
 
 /// A sync that was asked for: of which projects, and how far it goes.
@@ -113,6 +116,15 @@ pub enum Dialog<'a> {
     Plan { errand: Errand<'a>, plans: Vec<Plan<'a>>, scroll: Scroll },
     /// The projects that would be cloned, from where and into where: go, or not.
     Clone { projects: Vec<&'a Project>, scroll: Scroll },
+}
+
+/// The groups, up to be renamed, ordered, added to and taken from.
+#[derive(Debug, Default)]
+pub struct GroupList {
+    /// The group the cursor is on, by its name.
+    pub on: Option<String>,
+    /// A name being typed: of a new group, or of the one named.
+    pub naming: Option<(Option<String>, LineEditor)>,
 }
 
 /// Something ssh asks, and where the answer goes; none declines.
@@ -164,6 +176,8 @@ pub struct App<'a> {
     pub help: Option<Scroll>,
     /// The list of what has changed in the selected project's work tree, when it is up.
     pub changes: Option<Scroll>,
+    /// The groups, when they are up to be changed.
+    pub groups: Option<GroupList>,
     /// A closer look at a project, when one is up.
     pub page: Option<(Page, Scroll)>,
     pub toast: Toast,
@@ -292,6 +306,7 @@ impl<'a> App<'a> {
             help: None,
             marked: HashSet::new(),
             changes: None,
+            groups: None,
             page: None,
             toast: Toast::new().ttl(TOAST_TTL),
             reading: false,
@@ -429,6 +444,22 @@ impl<'a> App<'a> {
         self.sort = sort;
     }
 
+    /**
+    Every group and how many projects it has, in the order they are
+    listed in: those the configuration has tables of, in the order of
+    the tables, then each of the others where its first project is.
+    */
+    pub fn group_names(&self) -> Vec<(String, usize)> {
+        let of = |name: &str| self.config.projects.iter().filter(|project| project.group.as_deref() == Some(name)).count();
+        let mut names: Vec<&str> = self.config.groups.iter().map(String::as_str).collect();
+        for name in self.config.projects.iter().filter_map(|project| project.group.as_deref()) {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        names.into_iter().map(|name| (name.to_string(), of(name))).collect()
+    }
+
     /// List the projects anew, the cursor staying on its project.
     pub fn arrange(&mut self) {
         let name: Option<String> = self.selected().map(|report| report.project().name.clone());
@@ -451,24 +482,17 @@ impl<'a> App<'a> {
 
         let group = |i: usize| self.survey.reports[i].project().group.as_deref();
         let mut rows: Vec<Row> = Vec::with_capacity(listed.len());
-        if self.grouped && listed.iter().any(|&i| group(i).is_some()) {
-            // the ungrouped first, then the groups the configuration has tables of, in their order,
-            // then each of the others where its first project is in the configuration
+        // an empty group is listed when everything is, not when the list is narrowed to what is looked for
+        let whole: bool = filter.is_empty() && !self.attention;
+        let groups: Vec<(String, usize)> = self.group_names();
+        if self.grouped && (listed.iter().any(|&i| group(i).is_some()) || (whole && !groups.is_empty())) {
             rows.extend(listed.iter().filter(|&&i| group(i).is_none()).map(|&i| Row::Project(i)));
-            let mut groups: Vec<(usize, &str)> = Vec::new();
-            for &i in &listed {
-                if let Some(name) = group(i)
-                    && !groups.iter().any(|(_, known)| *known == name)
-                {
-                    let first: usize = (0..=i).find(|&k| group(k) == Some(name)).unwrap_or(i);
-                    groups.push((first, name));
+            for (name, _) in &groups {
+                let of: Vec<Row> = listed.iter().filter(|&&i| group(i) == Some(name)).map(|&i| Row::Project(i)).collect();
+                if !of.is_empty() || (whole && self.config.groups.contains(name)) {
+                    rows.push(Row::Group(name.clone()));
+                    rows.extend(of);
                 }
-            }
-            let tabled = |name: &str| self.config.groups.iter().position(|group| group == name);
-            groups.sort_by_key(|(first, name)| (tabled(name).is_none(), tabled(name), *first));
-            for (_, name) in groups {
-                rows.push(Row::Group(name.to_string()));
-                rows.extend(listed.iter().filter(|&&i| group(i) == Some(name)).map(|&i| Row::Project(i)));
             }
         } else {
             rows.extend(listed.into_iter().map(Row::Project));
@@ -644,6 +668,9 @@ impl<'a> App<'a> {
             }
             return Action::None;
         }
+        if self.groups.is_some() {
+            return self.groups_key(key);
+        }
         if self.dialog.is_some() {
             return self.dialog_key(key);
         }
@@ -686,6 +713,10 @@ impl<'a> App<'a> {
                 self.log_scroll.follow();
             }
             KeyCode::Char('?') | KeyCode::F(1) => self.help = Some(Scroll::new()),
+            KeyCode::Char('G') => {
+                let on: Option<String> = self.selected().and_then(|report| report.project().group.clone());
+                self.groups = Some(GroupList { on, naming: None });
+            }
             KeyCode::Char(' ') => self.toggle_mark(),
             KeyCode::Backspace => self.clear_marks(),
             KeyCode::Char('t') => self.list_changes(),
@@ -1162,6 +1193,91 @@ impl<'a> App<'a> {
             }
         }
         Action::None
+    }
+
+    /* ===== changes to the configuration ==================================== */
+
+    /// A key while the groups are up.
+    fn groups_key(&mut self, key: KeyEvent) -> Action<'a> {
+        let Some(mut list) = self.groups.take() else { return Action::None };
+        let names: Vec<(String, usize)> = self.group_names();
+        let at: usize = list.on.as_ref().and_then(|on| names.iter().position(|(name, _)| name == on)).unwrap_or(0);
+        let mut action: Action<'a> = Action::None;
+
+        if let Some((old, mut editor)) = list.naming.take() {
+            match key.code {
+                KeyCode::Esc => {}
+                KeyCode::Enter => {
+                    let new: String = editor.take().trim().to_string();
+                    let change: Option<Change> = match old {
+                        _ if new.is_empty() => None,
+                        Some(old) if old == new => None,
+                        Some(old) => Some(Change::RenameGroup { old, new: new.clone() }),
+                        None => Some(Change::AddGroup(new.clone())),
+                    };
+                    if let Some(change) = change {
+                        list.on = Some(new);
+                        action = self.edit(change);
+                    }
+                }
+                _ => {
+                    _ = editor.handle_key(key);
+                    list.naming = Some((old, editor));
+                }
+            }
+            self.groups = Some(list);
+            return action;
+        }
+
+        let step = |by: isize| names.get(at.saturating_add_signed(by).min(names.len().saturating_sub(1))).map(|(name, _)| name.clone());
+        // with Ctrl the group goes where the cursor would
+        let carried: bool = key.modifiers == KeyModifiers::CONTROL;
+        match (key.code, names.get(at)) {
+            (KeyCode::Up | KeyCode::Down, Some((name, _))) if carried => {
+                let before: bool = key.code == KeyCode::Up;
+                let other: Option<&(String, usize)> = if before { at.checked_sub(1).and_then(|i| names.get(i)) } else { names.get(at + 1) };
+                if let Some((other, _)) = other {
+                    list.on = Some(name.clone());
+                    let order: Vec<String> = names.iter().map(|(name, _)| name.clone()).collect();
+                    action = self.edit(Change::MoveGroup { name: name.clone(), other: other.clone(), before, order });
+                }
+            }
+            // Shift is how a capital is typed; any other chord is nothing here
+            _ if !(key.modifiers - KeyModifiers::SHIFT).is_empty() => {}
+            (KeyCode::Esc | KeyCode::Char('q' | 'G'), _) => return Action::None,
+            (KeyCode::Up | KeyCode::Char('k'), _) => list.on = step(-1),
+            (KeyCode::Down | KeyCode::Char('j'), _) => list.on = step(1),
+            (KeyCode::Char('n'), _) => list.naming = Some((None, LineEditor::default())),
+            (KeyCode::Char('r') | KeyCode::Enter, Some((name, _))) => list.naming = Some((Some(name.clone()), LineEditor::new(name.as_str()))),
+            (KeyCode::Char('x') | KeyCode::Delete, Some((name, 0))) => action = self.edit(Change::RemoveGroup(name.clone())),
+            (KeyCode::Char('x') | KeyCode::Delete, Some((name, _))) => self.toast.info(format!("{name} has projects: only an empty group is removed")),
+            _ => {}
+        }
+        self.groups = Some(list);
+        action
+    }
+
+    /// A change to the configuration files, unless something is under way that was begun with them as they are.
+    fn edit(&mut self, change: Change) -> Action<'a> {
+        match self.busy() {
+            true => Action::None,
+            false => Action::Edit(change),
+        }
+    }
+
+    /// A change was made, or could not be: say which.
+    pub fn edited(&mut self, change: &Change, made: Result<()>) {
+        match made {
+            Ok(()) => {
+                self.toast.info(change.done());
+                self.log.info(format!("configuration: {}", change.done()));
+            }
+            Err(e) => {
+                self.toast.error("the configuration was not changed (L: the log says why)");
+                self.log.error(format!("configuration not changed: {e:#}"));
+            }
+        }
+        self.arrange();
     }
 
     /* ===== toggles ========================================================= */
@@ -1962,6 +2078,34 @@ mod tests {
         assert_eq!((app.marks(), app.column()), (0, None));
         let Action::Fetch(jobs) = press(&mut app, KeyCode::Char('f')) else { panic!("no fetch") };
         assert!(jobs.iter().all(|job| job.project.name == "beta"));
+    }
+
+    #[test]
+    fn the_groups_are_changed_from_their_list() {
+        let config = fake::config();
+        let state = State::default();
+        let mut app = App::new(&config, fake::survey(&config), &state);
+        assert_eq!(app.group_names(), [("tools".to_string(), 2), ("libs".to_string(), 2)], "the hidden one counted");
+        _ = press(&mut app, KeyCode::Char('G'));
+        // a new one: n, its name, Enter
+        _ = press(&mut app, KeyCode::Char('n'));
+        type_in(&mut app, " kit ");
+        assert_eq!(press(&mut app, KeyCode::Enter), Action::Edit(Change::AddGroup("kit".to_string())));
+        // the cursor is on the first: another name for it, and down a place
+        _ = press(&mut app, KeyCode::Up);
+        _ = press(&mut app, KeyCode::Char('r'));
+        type_in(&mut app, "2");
+        assert_eq!(press(&mut app, KeyCode::Enter), Action::Edit(Change::RenameGroup { old: "tools".to_string(), new: "tools2".to_string() }));
+        app.groups.as_mut().unwrap().on = Some("tools".to_string());
+        let moved = Change::MoveGroup { name: "tools".to_string(), other: "libs".to_string(), before: false, order: vec!["tools".to_string(), "libs".to_string()] };
+        let carry = |app: &mut App<'_>, code: KeyCode| app.key(KeyEvent::new(code, KeyModifiers::CONTROL)) == Action::None;
+        assert_eq!(app.key(KeyEvent::new(KeyCode::Down, KeyModifiers::CONTROL)), Action::Edit(moved));
+        assert!(carry(&mut app, KeyCode::Up), "the first goes no further up");
+        // only an empty one is removed
+        assert_eq!(press(&mut app, KeyCode::Char('x')), Action::None);
+        assert!(app.toast.get().unwrap().1.contains("only an empty group"));
+        _ = press(&mut app, KeyCode::Esc);
+        assert!(app.groups.is_none());
     }
 
     #[test]

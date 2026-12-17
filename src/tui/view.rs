@@ -59,8 +59,11 @@ static MIRROR_MARK: &str = " m";
 /// How many of the paths changed the pane lists; the rest are in the list `t` puts up.
 const CHANGES_SHOWN: usize = 8;
 static CHANGES_KEYS: &str = "↑ ↓ scroll · Esc closes";
+static GROUPS_KEYS: &str = "↑ ↓ choose · n new · r rename · x remove, when empty · Ctrl-↑ Ctrl-↓ move · Esc closes";
 static PAGE_KEYS: &str = "↑ ↓ PgUp PgDn scroll · ← → sideways · Esc closes";
 /// Before a remote's URL, on the line under its name.
+/// Before the line the cursor of a list is on; two blanks before the others.
+static CURSOR_MARK: &str = "▸ ";
 static URL_INDENT: &str = "    ";
 
 const DIM: Style = Style::new().add_modifier(Modifier::DIM);
@@ -136,6 +139,8 @@ static HELP: &str = "\
  P               push every project listed everywhere: before leaving this machine
  c               clone the project, when it is not on this machine: from the url the configuration has for it
  C               clone every project listed that is not here
+ G               the groups: a new one, another name or place for one, an empty one removed. Written to the
+                   configuration file, in whichever of its files each thing is
  H               hold the project, or let it go
  m               on a host's column: the remote there synced with, a mirror, ignored
  X               call what is under way off
@@ -159,7 +164,7 @@ static HELP: &str = "\
 
  A sync shows what it would do before it does any of it. Nothing is forced: a branch that has diverged is left
  until a rebase or a merge is chosen for it, and one that ends in conflicts is put back as it was. What H and m
- toggle is kept in the state file; the configuration file is not written to.";
+ toggle is kept in the state file, not in the configuration file.";
 
 /* ===== the frame =========================================================== */
 
@@ -208,6 +213,17 @@ pub fn draw(frame: &mut Frame, app: &mut App, now: SystemTime) {
     if let Some((page, scroll)) = &mut app.page {
         let popup = HelpPopup::new(page_text(page)).title(page.title.as_str()).style(Color::Yellow).footer(PAGE_KEYS);
         frame.render_stateful_widget(popup, frame.area(), scroll);
+    }
+    if let Some(list) = &app.groups {
+        let popup = HelpPopup::new(groups_text(&app.group_names(), list.on.as_deref())).title("groups").style(Color::Yellow).footer(GROUPS_KEYS);
+        frame.render_widget(popup, frame.area());
+        if let Some((old, editor)) = &list.naming {
+            let title: String = match old {
+                Some(old) => format!("rename the group {old}"),
+                None => "a new group".to_string(),
+            };
+            frame.render_widget(InputDialog::new(title.as_str(), "its name:", editor).hint("Enter names it, Esc not now"), frame.area());
+        }
     }
     match &mut app.dialog {
         Some(Dialog::Plan { errand, plans, scroll }) => {
@@ -307,7 +323,7 @@ fn diverged_text(errand: &Errand, choice: Diverged) -> Text<'static> {
     ];
     for option in Diverged::iter() {
         lines.push(match option == choice {
-            true => Line::styled(format!("▸ {option}"), BOLD),
+            true => Line::styled(format!("{CURSOR_MARK}{option}"), BOLD),
             false => Line::raw(format!("  {option}")),
         });
     }
@@ -542,6 +558,24 @@ fn change_line(change: &Change) -> Line<'static> {
     ])
 }
 
+/// The groups in the order they are listed in, each with how many projects it has; `on` is the cursor's.
+fn groups_text(groups: &[(String, usize)], on: Option<&str>) -> Text<'static> {
+    if groups.is_empty() {
+        return Text::from(Line::styled("  no groups yet: n makes one", DIM));
+    }
+    let on: &str = on.filter(|on| groups.iter().any(|(name, _)| name == on)).unwrap_or(groups[0].0.as_str());
+    let wide: usize = groups.iter().map(|(name, _)| name.chars().count()).max().unwrap_or(0);
+    let line = |(name, projects): &(String, usize)| {
+        let (mark, style): (&str, Style) = if name == on { (CURSOR_MARK, BOLD) } else { ("  ", Style::new()) };
+        let count: Span = match projects {
+            0 => Span::styled("empty", DIM),
+            n => Span::styled(plural(*n, "project"), DIM),
+        };
+        Line::from(vec![Span::raw(mark), Span::styled(format!("{name:<wide$}  "), style), count])
+    };
+    Text::from(groups.iter().map(line).collect::<Vec<Line>>())
+}
+
 /// A line of a diff in the colours git gives it, by what it begins with.
 fn diff_style(line: &str) -> Style {
     match line {
@@ -637,7 +671,7 @@ fn detail(app: &App, report: &Report, place: Option<&Place>, now: SystemTime) ->
         let place_w: usize = remotes.iter().map(|remote| remote.place.label().len()).max().unwrap_or(0);
         for remote in remotes {
             let marked: bool = place == Some(&remote.place);
-            let lead: Span = Span::styled(if marked { "▸ " } else { "  " }, BEHIND);
+            let lead: Span = Span::styled(if marked { CURSOR_MARK } else { "  " }, BEHIND);
             let name: String = format!("{:<name_w$}  {:<place_w$}  {}", remote.name, remote.place.label(), remote.role);
             lines.push(Line::from(vec![lead, Span::styled(name, if marked { BOLD } else { Style::new() })]));
             lines.push(Line::from(vec![Span::raw(URL_INDENT), Span::styled(remote.url.clone(), DIM)]));
@@ -908,6 +942,23 @@ mod tests {
         assert!(line_with(&screen, "the last").contains("the last of it"));
         press(&mut app, KeyCode::Esc);
         assert!(app.page.is_none());
+    }
+
+    #[test]
+    fn the_groups_are_listed_to_be_changed_and_a_name_is_typed_over_them() {
+        let config = fake::config();
+        let state = State::default();
+        let mut app = App::new(&config, fake::survey(&config), &state);
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Char('G'));
+        let screen = render(&mut app, 130, 20);
+        assert!(line_with(&screen, "┌ groups").contains("┌ groups ─"));
+        assert!(line_with(&screen, "▸ tools").contains("│ ▸ tools  2 projects"), "{screen:#?}");
+        assert!(line_with(&screen, "  libs").contains("│   libs   2 projects"), "{screen:#?}");
+        press(&mut app, KeyCode::Char('r'));
+        let screen = render(&mut app, 130, 20);
+        assert!(line_with(&screen, "rename the group").contains("┌ rename the group tools "), "{screen:#?}");
+        assert!(screen.iter().any(|line| line.contains("tools") && !line.contains("rename") && !line.contains("projects")), "the name as it is, to be changed");
     }
 
     #[test]

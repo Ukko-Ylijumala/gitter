@@ -119,6 +119,7 @@ read again every half a minute, and on `r`.
 | `P` | push every project listed everywhere |
 | `c` | clone the project, when it is not on this machine |
 | `C` | clone every project listed that is not on this machine |
+| `G` | the groups: `n` a new one, `r` another name, `Ctrl-↑` `Ctrl-↓` up and down a place, `x` an empty one removed |
 | `H` | hold the project, or let it go |
 | `m` | on a host's column: the remote there `sync`, `mirror` or `ignore`, round |
 | `X` | call what is under way off |
@@ -207,6 +208,11 @@ Two of them have names, for the two ends of a day on a machine:
 - `gitter leave` pushes everything everywhere, the mirrors too, then
   lists what is still only on this machine: changes not committed,
   stashes, branches a remote lacks commits of.
+
+What `G` changes is written to the configuration file, in whichever of
+its files each thing is written, and the rest of the file is left as it
+is: its comments, its layout, the order of what was not moved. A group
+is moved among the groups of its own file only.
 
 `H` and `m` in the TUI hold a project and give a remote another role
 without writing to the configuration file: what they toggle is kept in

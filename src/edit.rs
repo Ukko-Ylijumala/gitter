@@ -58,6 +58,17 @@ pub enum Place<'n> {
     After(&'n str),
 }
 
+/// A change to the configuration that was asked for, to be [made](Change::make).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Change {
+    AddGroup(String),
+    RenameGroup { old: String, new: String },
+    /// Only an empty one.
+    RemoveGroup(String),
+    /// A group to stand before another or after it; `order` is every group, as they are listed now.
+    MoveGroup { name: String, other: String, before: bool, order: Vec<String> },
+}
+
 /// One file of a configuration.
 #[derive(Debug)]
 struct Doc {
@@ -91,6 +102,36 @@ impl Place<'_> {
     fn name(&self) -> &str {
         match self {
             Self::Before(name) | Self::After(name) => name,
+        }
+    }
+}
+
+impl Change {
+    /// Make the change in the files `config` was read from, and return the configuration they now are.
+    pub fn make(&self, config: &Config) -> Result<Config> {
+        let mut files = Files::open(config)?;
+        match self {
+            Self::AddGroup(name) => files.add_group(name)?,
+            Self::RenameGroup { old, new } => files.rename(Kind::Group, old, new)?,
+            Self::RemoveGroup(name) => files.remove(Kind::Group, name)?,
+            Self::MoveGroup { name, other, before, order } => {
+                // a group that has no table has no place of its own to be moved from
+                files.ensure_groups(order.iter().map(String::as_str))?;
+                let place: Place = if *before { Place::Before(other) } else { Place::After(other) };
+                files.shift(Kind::Group, name, place)?;
+            }
+        }
+        files.save()
+    }
+
+    /// What was done, for saying so.
+    pub fn done(&self) -> String {
+        match self {
+            Self::AddGroup(name) => format!("group {name} added"),
+            Self::RenameGroup { old, new } => format!("group {old} is now {new}"),
+            Self::RemoveGroup(name) => format!("group {name} removed"),
+            Self::MoveGroup { name, other, before: true, .. } => format!("group {name} moved before {other}"),
+            Self::MoveGroup { name, other, before: false, .. } => format!("group {name} moved after {other}"),
         }
     }
 }
@@ -614,6 +655,24 @@ url = \"git@example.com:alice/foo.git\"
         let of = |name: &str| config.project(name).unwrap().group.as_deref();
         assert_eq!((of("foo"), of("qux"), of("baz")), (Some("kit"), Some("kit"), Some("libs")));
         assert!(text(&tmp, "shared.toml").contains("group = \"kit\" # for now"));
+    }
+
+    #[test]
+    fn a_group_with_no_table_gets_one_when_it_is_moved_and_the_others_with_it() {
+        let (tmp, config) = files();
+        assert!(config.groups.is_empty());
+        let order: Vec<String> = vec!["tools".to_string(), "libs".to_string()];
+        let change = Change::MoveGroup { name: "libs".to_string(), other: "tools".to_string(), before: true, order };
+        let config = change.make(&config).unwrap();
+        assert_eq!(config.groups, ["libs", "tools"]);
+        assert!(text(&tmp, "config.toml").contains("\n[group.libs]\n\n[group.tools]\n\n# here it is elsewhere\n"), "{}", text(&tmp, "config.toml"));
+        assert_eq!(change.done(), "group libs moved before tools");
+
+        let config = Change::RenameGroup { old: "libs".to_string(), new: "kit".to_string() }.make(&config).unwrap();
+        assert_eq!((config.groups.as_slice(), config.project("baz").unwrap().group.as_deref()), (&["kit".to_string(), "tools".to_string()][..], Some("kit")));
+        assert!(Change::RemoveGroup("kit".to_string()).make(&config).is_err());
+        let config = Change::AddGroup("spare".to_string()).make(&config).unwrap();
+        assert_eq!(Change::RemoveGroup("spare".to_string()).make(&config).unwrap().groups, ["kit", "tools"]);
     }
 
     #[test]
