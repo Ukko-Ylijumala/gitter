@@ -139,6 +139,8 @@ static HELP: &str = "\
  P               push every project listed everywhere: before leaving this machine
  c               clone the project, when it is not on this machine: from the url the configuration has for it
  C               clone every project listed that is not here
+ e               the project's name, its group and its remotes, to be changed: in the configuration file, and
+                   the remotes in its repository too
  G               the groups: a new one, another name or place for one, an empty one removed. Written to the
                    configuration file, in whichever of its files each thing is
  H               hold the project, or let it go
@@ -213,6 +215,9 @@ pub fn draw(frame: &mut Frame, app: &mut App, now: SystemTime) {
     if let Some((page, scroll)) = &mut app.page {
         let popup = HelpPopup::new(page_text(page)).title(page.title.as_str()).style(Color::Yellow).footer(PAGE_KEYS);
         frame.render_stateful_widget(popup, frame.area(), scroll);
+    }
+    if let Some(editing) = &app.editing {
+        frame.render_widget(&editing.form, frame.area());
     }
     if let Some(list) = &app.groups {
         let popup = HelpPopup::new(groups_text(&app.group_names(), list.on.as_deref())).title("groups").style(Color::Yellow).footer(GROUPS_KEYS);
@@ -959,6 +964,21 @@ mod tests {
         let screen = render(&mut app, 130, 20);
         assert!(line_with(&screen, "rename the group").contains("┌ rename the group tools "), "{screen:#?}");
         assert!(screen.iter().any(|line| line.contains("tools") && !line.contains("rename") && !line.contains("projects")), "the name as it is, to be changed");
+    }
+
+    #[test]
+    fn a_projects_form_has_its_name_its_group_and_its_remotes() {
+        let config = fake::config();
+        let state = State::default();
+        let mut app = App::new(&config, fake::survey(&config), &state);
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Char('e'));
+        let screen = render(&mut app, 130, 30);
+        assert!(line_with(&screen, "┌ change alpha").contains("┌ change alpha ─"), "{screen:#?}");
+        for (label, value) in [("name", "alpha"), ("group", "tools"), ("remote", "origin"), ("remote", "backup"), ("new remote", "")] {
+            assert!(screen.iter().any(|line| line.contains(label) && line.contains(value)), "{label} {value}: {screen:#?}");
+        }
+        assert!(line_with(&screen, "taken away").contains("A remote whose name is taken away is removed."));
     }
 
     #[test]

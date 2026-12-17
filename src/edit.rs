@@ -23,6 +23,7 @@ read is an error, and the files stay as they were.
 */
 
 use anyhow::{Context, Result, anyhow, bail};
+use indexmap::IndexMap;
 use miniappkit::config::{Layer, read_text_optional};
 use std::{
     ffi::OsString,
@@ -30,12 +31,18 @@ use std::{
     path::{Path, PathBuf},
 };
 use strum::{Display, IntoStaticStr};
-use toml_edit::{DocumentMut, Item, Table, Value};
+use toml_edit::{DocumentMut, InlineTable, Item, Table, Value};
 
-use crate::config::{Config, NewProject, gap_after, render_project};
+use crate::{
+    config::{Config, NewProject, Urls, gap_after, render_project},
+    git::{self, git},
+};
 
 /// The key of a project's table that names its group.
 const GROUP_KEY: &str = "group";
+/// The keys of a project's table that hold its remotes' URLs, and their roles by their names.
+const URL_KEY: &str = "url";
+const ROLES_KEY: &str = "remote";
 /// The key every project has, in the file that says where it is on this machine.
 const PATH_KEY: &str = "path";
 /// After the name of a file while it is written, beside it; renamed over it when it is whole.
@@ -67,6 +74,45 @@ pub enum Change {
     RemoveGroup(String),
     /// A group to stand before another or after it; `order` is every group, as they are listed now.
     MoveGroup { name: String, other: String, before: bool, order: Vec<String> },
+    /// A project's name, its group, its remotes: the remotes in its repository too, if it is on this machine.
+    Project(ProjectEdit),
+}
+
+/// A remote of a project as its editor leaves it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteEdit {
+    /// What it was called and its URL before; none of one that is new.
+    pub was: Option<(String, String)>,
+    pub name: String,
+    pub url: String,
+}
+
+/// The remotes of a project as they were and as they shall be: one that was there and is not is removed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteEdits {
+    /// What they were called.
+    pub before: Vec<String>,
+    pub now: Vec<RemoteEdit>,
+}
+
+/// What is changed of one project; what is none stays as it is.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProjectEdit {
+    /// The project, by the name it has.
+    pub project: String,
+    pub rename: Option<String>,
+    /// The group it goes to, or out of every group.
+    pub group: Option<Option<String>>,
+    pub remotes: Option<RemoteEdits>,
+}
+
+/// One thing done to a remote, in the repository and in what the files say of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoteStep {
+    Remove(String),
+    Rename { old: String, new: String },
+    SetUrl { name: String, url: String },
+    Add { name: String, url: String },
 }
 
 /// One file of a configuration.
@@ -120,6 +166,7 @@ impl Change {
                 let place: Place = if *before { Place::Before(other) } else { Place::After(other) };
                 files.shift(Kind::Group, name, place)?;
             }
+            Self::Project(edit) => edit.make(config, &mut files)?,
         }
         files.save()
     }
@@ -132,8 +179,139 @@ impl Change {
             Self::RemoveGroup(name) => format!("group {name} removed"),
             Self::MoveGroup { name, other, before: true, .. } => format!("group {name} moved before {other}"),
             Self::MoveGroup { name, other, before: false, .. } => format!("group {name} moved after {other}"),
+            Self::Project(edit) => match &edit.rename {
+                Some(new) => format!("{} changed, and is now {new}", edit.project),
+                None => format!("{} changed", edit.project),
+            },
         }
     }
+}
+
+impl RemoteEdit {
+    /// What it was called before, if it was there.
+    fn was_called(&self) -> Option<&str> {
+        self.was.as_ref().map(|(name, _)| name.as_str())
+    }
+}
+
+impl RemoteEdits {
+    /**
+    What is to be done, in the order it is done in: what is removed
+    first, so that its name is free for another, then the new names, the
+    new URLs, and what is added.
+    */
+    pub fn steps(&self) -> Result<Vec<RemoteStep>> {
+        let was = RemoteEdit::was_called;
+        for (i, edit) in self.now.iter().enumerate() {
+            if edit.name.is_empty() || edit.url.is_empty() {
+                bail!("a remote needs a name and a URL");
+            }
+            if self.now[..i].iter().any(|other| other.name == edit.name) {
+                bail!("two remotes cannot both be called {}", edit.name);
+            }
+            // a name another remote has until it is renamed itself: git would refuse, half way through
+            if was(edit) != Some(edit.name.as_str()) && self.now.iter().any(|other| was(other) == Some(edit.name.as_str())) {
+                bail!("{} is the name of another remote that is renamed too: one of them at a time", edit.name);
+            }
+        }
+        let kept = |name: &String| self.now.iter().any(|edit| was(edit) == Some(name.as_str()));
+        let mut steps: Vec<RemoteStep> = self.before.iter().filter(|name| !kept(name)).map(|name| RemoteStep::Remove(name.clone())).collect();
+        let renamed = self.now.iter().filter_map(|edit| Some((was(edit)?, edit))).filter(|(old, edit)| *old != edit.name);
+        steps.extend(renamed.map(|(old, edit)| RemoteStep::Rename { old: old.to_string(), new: edit.name.clone() }));
+        let moved = self.now.iter().filter(|edit| edit.was.as_ref().is_some_and(|(_, url)| *url != edit.url));
+        steps.extend(moved.map(|edit| RemoteStep::SetUrl { name: edit.name.clone(), url: edit.url.clone() }));
+        let added = self.now.iter().filter(|edit| edit.was.is_none());
+        steps.extend(added.map(|edit| RemoteStep::Add { name: edit.name.clone(), url: edit.url.clone() }));
+        Ok(steps)
+    }
+
+    /**
+    The URLs the files shall have for the project, which had `had`: the
+    remotes that were there in the order they were in, each with the URL
+    it was written with unless that was changed, then the rest.
+    */
+    fn urls(&self, had: &IndexMap<String, String>) -> IndexMap<String, String> {
+        let mut urls: IndexMap<String, String> = IndexMap::new();
+        for (name, written) in had {
+            let Some(edit) = self.now.iter().find(|edit| edit.was.as_ref().is_some_and(|(was, _)| was == name)) else { continue };
+            let same: bool = edit.was.as_ref().is_some_and(|(_, url)| *url == edit.url);
+            urls.insert(edit.name.clone(), if same { written.clone() } else { edit.url.clone() });
+        }
+        for edit in &self.now {
+            urls.entry(edit.name.clone()).or_insert_with(|| edit.url.clone());
+        }
+        urls
+    }
+}
+
+impl ProjectEdit {
+    /// Whether nothing is changed.
+    pub fn is_empty(&self) -> bool {
+        self.rename.is_none() && self.group.is_none() && self.remotes.is_none()
+    }
+
+    /**
+    Make the change in `files`, which are not written here, and to the
+    remotes of the project's repository if it is on this machine: that
+    last, when the files as they would be have been read back, so that
+    a change the configuration cannot take leaves the repository alone.
+    */
+    fn make(&self, config: &Config, files: &mut Files) -> Result<()> {
+        let name: &str = &self.project;
+        let project = config.project(name).ok_or_else(|| anyhow!("no project {name:?} in the configuration"))?;
+        match &self.group {
+            Some(Some(group)) => files.set(Kind::Project, name, GROUP_KEY, group.as_str())?,
+            Some(None) => files.unset(Kind::Project, name, GROUP_KEY)?,
+            None => {}
+        }
+        let steps: Vec<RemoteStep> = match &self.remotes {
+            Some(remotes) => {
+                let steps: Vec<RemoteStep> = remotes.steps()?;
+                match Urls::of(remotes.urls(&project.urls)) {
+                    None => files.unset(Kind::Project, name, URL_KEY)?,
+                    Some(Urls::One(url)) => files.set(Kind::Project, name, URL_KEY, url)?,
+                    Some(Urls::Named(urls)) => files.set(Kind::Project, name, URL_KEY, urls.into_iter().collect::<InlineTable>())?,
+                }
+                for step in &steps {
+                    match step {
+                        RemoteStep::Remove(old) => files.rename_role(name, old, None)?,
+                        RemoteStep::Rename { old, new } => files.rename_role(name, old, Some(new))?,
+                        RemoteStep::SetUrl { .. } | RemoteStep::Add { .. } => {}
+                    }
+                }
+                steps
+            }
+            None => Vec::new(),
+        };
+        if let Some(new) = &self.rename {
+            files.rename(Kind::Project, name, new)?;
+        }
+        files.config().context("that would leave a configuration that cannot be read, so nothing was changed")?;
+
+        // only a repository has remotes to change: a project not cloned here has what the files say
+        if !steps.is_empty() && git::remotes(&project.path).is_ok() {
+            apply(&project.path, &steps)?;
+        }
+        Ok(())
+    }
+}
+
+/// Do `steps` to the remotes of the repository at `dir`. A name git would not take stops it before the first.
+fn apply(dir: &Path, steps: &[RemoteStep]) -> Result<()> {
+    for step in steps {
+        if let RemoteStep::Rename { new: name, .. } | RemoteStep::Add { name, .. } = step {
+            git(dir, &["check-ref-format", &format!("refs/remotes/{name}/HEAD")]).map_err(|_| anyhow!("{name:?} is no name for a remote"))?;
+        }
+    }
+    for step in steps {
+        match step {
+            RemoteStep::Remove(name) => git(dir, &["remote", "remove", name])?,
+            RemoteStep::Rename { old, new } => git(dir, &["remote", "rename", old, new])?,
+            RemoteStep::SetUrl { name, url } => git(dir, &["remote", "set-url", name, url])?,
+            RemoteStep::Add { name, url } => git(dir, &["remote", "add", name, url])?,
+        };
+    }
+    Ok(())
 }
 
 impl Files {
@@ -216,6 +394,22 @@ impl Files {
         for doc in &mut self.docs {
             if let Some(table) = table_mut(&mut doc.doc, kind, name)? {
                 table.remove(key);
+            }
+        }
+        Ok(())
+    }
+
+    /// The role the files give the remote `old` of a project is that of `new` from now on; of none, taken out.
+    fn rename_role(&mut self, project: &str, old: &str, new: Option<&str>) -> Result<()> {
+        for doc in &mut self.docs {
+            let Some(table) = table_mut(&mut doc.doc, Kind::Project, project)? else { continue };
+            let Some(roles) = table.get_mut(ROLES_KEY).and_then(Item::as_table_like_mut) else { continue };
+            let role: Option<Item> = roles.remove(old);
+            if let (Some(role), Some(new)) = (role, new) {
+                roles.insert(new, role);
+            }
+            if roles.is_empty() {
+                table.remove(ROLES_KEY);
             }
         }
         Ok(())
@@ -503,6 +697,7 @@ fn write(path: &Path, text: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{config::Role, testrepo::Rig};
     use std::os::unix::fs::symlink;
     use tempfile::{TempDir, tempdir};
 
@@ -673,6 +868,59 @@ url = \"git@example.com:alice/foo.git\"
         assert!(Change::RemoveGroup("kit".to_string()).make(&config).is_err());
         let config = Change::AddGroup("spare".to_string()).make(&config).unwrap();
         assert_eq!(Change::RemoveGroup("spare".to_string()).make(&config).unwrap().groups, ["kit", "tools"]);
+    }
+
+    #[test]
+    fn a_projects_remotes_are_changed_in_its_repository_and_in_the_files() {
+        let rig = Rig::new();
+        let tmp = tempdir().unwrap();
+        let file = tmp.path().join("config.toml");
+        let (origin, backup): (String, String) = (rig.origin.path().display().to_string(), rig.backup.path().display().to_string());
+        let written: String = format!(
+            "[project.foo]\npath = \"{}\"\ngroup = \"tools\"\nremote.backup = \"ignore\"\nurl = {{ origin = \"{origin}\", backup = \"{backup}\" }}\n",
+            rig.here.path().display()
+        );
+        fs::write(&file, &written).unwrap();
+        let config = Config::load(Some(&file)).unwrap();
+
+        let kept = |name: &str, url: &String, now: &str| RemoteEdit { was: Some((name.to_string(), url.clone())), name: now.to_string(), url: url.clone() };
+        let remotes = RemoteEdits {
+            before: vec!["origin".to_string(), "backup".to_string()],
+            now: vec![kept("origin", &origin, "origin"), kept("backup", &backup, "mirror"), RemoteEdit { was: None, name: "work".to_string(), url: "git@git.example.org:team/foo.git".to_string() }],
+        };
+        let edit = ProjectEdit { project: "foo".to_string(), rename: Some("foo2".to_string()), group: Some(None), remotes: Some(remotes) };
+        let config = Change::Project(edit).make(&config).unwrap();
+
+        let listed: Vec<String> = git::remotes(rig.here.path()).unwrap().into_iter().map(|remote| remote.name).collect();
+        assert_eq!(listed, ["mirror", "origin", "work"]);
+        let foo = config.project("foo2").unwrap();
+        assert_eq!(foo.group, None);
+        assert_eq!(foo.urls.keys().collect::<Vec<_>>(), ["origin", "mirror", "work"], "in the order they were written, the new one last");
+        assert_eq!(foo.remote.get("mirror"), Some(&Role::Ignore), "the role went with the name");
+        assert!(fs::read_to_string(&file).unwrap().starts_with("[project.foo2]\npath = "));
+
+        // the last but one taken away, and another URL for the first: one URL left is the origin's
+        let edit = ProjectEdit {
+            project: "foo2".to_string(),
+            remotes: Some(RemoteEdits {
+                before: vec!["origin".to_string(), "mirror".to_string(), "work".to_string()],
+                now: vec![RemoteEdit { was: Some(("origin".to_string(), origin.clone())), name: "origin".to_string(), url: backup.clone() }],
+            }),
+            ..ProjectEdit::default()
+        };
+        let config = Change::Project(edit).make(&config).unwrap();
+        assert_eq!(git::remotes(rig.here.path()).unwrap(), [git::Remote { name: "origin".to_string(), url: backup.clone() }]);
+        let foo = config.project("foo2").unwrap();
+        assert_eq!((foo.urls.len(), foo.urls.get("origin")), (1, Some(&backup)));
+        assert!(foo.remote.is_empty());
+        assert!(fs::read_to_string(&file).unwrap().contains(&format!("\nurl = \"{backup}\"\n")));
+
+        // a name git would not take is refused before anything is done, in the files too
+        let bad = RemoteEdits { before: vec!["origin".to_string()], now: vec![RemoteEdit { was: Some(("origin".to_string(), backup.clone())), name: "a b".to_string(), url: backup.clone() }] };
+        let before: String = fs::read_to_string(&file).unwrap();
+        assert!(Change::Project(ProjectEdit { project: "foo2".to_string(), remotes: Some(bad), ..ProjectEdit::default() }).make(&config).is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), before);
+        assert_eq!(git::remotes(rig.here.path()).unwrap().len(), 1);
     }
 
     #[test]

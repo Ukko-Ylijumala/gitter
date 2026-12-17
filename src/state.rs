@@ -136,6 +136,39 @@ impl State {
         })
     }
 
+    /// What is remembered of the project `old` is of `new` from now on: it was renamed.
+    pub fn rename_project(&self, old: &str, new: &str) -> Result<()> {
+        self.write(|memory| {
+            if let Some(times) = memory.fetched.remove(old) {
+                memory.fetched.insert(new.to_string(), times);
+            }
+            if let Some(hold) = memory.hold.remove(old) {
+                memory.hold.insert(new.to_string(), hold);
+            }
+            if let Some(roles) = memory.role.remove(old) {
+                memory.role.insert(new.to_string(), roles);
+            }
+        })
+    }
+
+    /// What is remembered of `old`, a remote of `project`, is of `new` from now on; of none, forgotten.
+    pub fn rename_remote(&self, project: &str, old: &str, new: Option<&str>) -> Result<()> {
+        self.write(|memory| {
+            let time: Option<u64> = memory.fetched.get_mut(project).and_then(|times| times.remove(old));
+            let role: Option<Role> = memory.role.get_mut(project).and_then(|roles| roles.remove(old));
+            if let Some(new) = new {
+                if let Some(time) = time {
+                    memory.fetched.entry(project.to_string()).or_default().insert(new.to_string(), time);
+                }
+                if let Some(role) = role {
+                    memory.role.entry(project.to_string()).or_default().insert(new.to_string(), role);
+                }
+            }
+            memory.fetched.retain(|_, times| !times.is_empty());
+            memory.role.retain(|_, roles| !roles.is_empty());
+        })
+    }
+
     /// Lay what was toggled here over `config`: a project of the memory that it does not have is passed by.
     pub fn overlay(&self, config: &mut Config) {
         let memory = self.memory();

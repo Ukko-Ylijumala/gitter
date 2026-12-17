@@ -35,6 +35,7 @@ use self::{
 use crate::{
     askpass::AskServer,
     config::Config,
+    edit::{Change, RemoteStep},
     paths::RunDir,
     report::Survey,
     ssh::Ask,
@@ -68,6 +69,22 @@ fn laid(base: &Config, state: &State) -> &'static Config {
     let mut config: Config = base.clone();
     state.overlay(&mut config);
     Box::leak(Box::new(config))
+}
+
+/// Give what the state file keeps by the name of a project or of a remote the name `change` gave it.
+fn remember(state: &State, change: &Change) -> Result<()> {
+    let Change::Project(edit) = change else { return Ok(()) };
+    for step in edit.remotes.iter().flat_map(|remotes| remotes.steps().unwrap_or_default()) {
+        match step {
+            RemoteStep::Remove(old) => state.rename_remote(&edit.project, &old, None)?,
+            RemoteStep::Rename { old, new } => state.rename_remote(&edit.project, &old, Some(&new))?,
+            RemoteStep::SetUrl { .. } | RemoteStep::Add { .. } => {}
+        }
+    }
+    match &edit.rename {
+        Some(new) => state.rename_project(&edit.project, new),
+        None => Ok(()),
+    }
 }
 
 /**
@@ -186,6 +203,8 @@ pub fn run(base: &Config, state: &State, state_error: Option<String>, no_prompt:
                                 app.config = laid(base, state);
                                 outdated = true;
                             });
+                            // what is remembered of a project or a remote by its name goes with the name
+                            let made: Result<()> = made.and_then(|()| remember(state, &change));
                             app.edited(&change, made);
                         }
                         Action::None => {}

@@ -12,7 +12,8 @@ the loop as an [Action].
 use anyhow::{Error, Result};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use minitui::{
-    Column, Filter, FilterOutcome, GridState, LineEditor, LogBuffer, LogLevel, LogScroll, Scroll, Sort, Toast, Width, is_ctrl_c,
+    Column, Field, Filter, FilterOutcome, Form, FormAction, GridState, LineEditor, LogBuffer, LogLevel, LogScroll, Scroll, Sort, Toast, Width,
+    is_ctrl_c,
 };
 use std::{
     cmp::{Ordering, Reverse},
@@ -27,7 +28,7 @@ use super::query;
 use crate::{
     askpass::Question,
     config::{Config, OnDiverged, Project, Role},
-    edit::Change,
+    edit::{Change, ProjectEdit, RemoteEdit, RemoteEdits},
     inventory::{self, Checkout, Place, RemoteInfo, role_of},
     look::{Look, Page, What},
     report::{Report, Survey, against},
@@ -40,8 +41,15 @@ use crate::{
 /// The columns before the hosts' and after them.
 const LEADING: [&str; 3] = ["project", "branch", "local"];
 const TRAILING: [&str; 2] = ["fetched", "commit"];
+/// A project's form is at least this wide: a URL is long.
+const FORM_MIN_W: u16 = 76;
+static FORM_NOTE: &str = "A remote whose name is taken away is removed. In the repository too, if it is on this machine.";
 /// How long a word about the last key stays in the status line.
 const TOAST_TTL: Duration = Duration::from_secs(4);
+/// The fields of a project's form: its name, its group, then a name and a URL for each remote.
+const NAME_FIELD: usize = 0;
+const GROUP_FIELD: usize = 1;
+const REMOTE_FIELDS: usize = 2;
 /// How many lines of what happened are kept.
 const LOG_LINES: usize = 1000;
 
@@ -127,6 +135,17 @@ pub struct GroupList {
     pub naming: Option<(Option<String>, LineEditor)>,
 }
 
+/// A project up to be changed: its name, its group, its remotes.
+#[derive(Debug)]
+pub struct ProjectForm {
+    /// The project, by the name it has.
+    pub project: String,
+    pub form: Form,
+    /// Its group and its remotes, each a name and a URL, as they are.
+    group: Option<String>,
+    remotes: Vec<(String, String)>,
+}
+
 /// Something ssh asks, and where the answer goes; none declines.
 #[derive(Debug)]
 pub struct Asked {
@@ -176,6 +195,10 @@ pub struct App<'a> {
     pub help: Option<Scroll>,
     /// The list of what has changed in the selected project's work tree, when it is up.
     pub changes: Option<Scroll>,
+    /// The cursor's project, when it is up to be changed.
+    pub editing: Option<ProjectForm>,
+    /// The project the cursor goes to when the repositories are next read: one that was given another name.
+    follow: Option<String>,
     /// The groups, when they are up to be changed.
     pub groups: Option<GroupList>,
     /// A closer look at a project, when one is up.
@@ -306,6 +329,8 @@ impl<'a> App<'a> {
             help: None,
             marked: HashSet::new(),
             changes: None,
+            editing: None,
+            follow: None,
             groups: None,
             page: None,
             toast: Toast::new().ttl(TOAST_TTL),
@@ -412,7 +437,7 @@ impl<'a> App<'a> {
 
     /// The repositories were looked at again: the same view of what they are now.
     pub fn replace(&mut self, survey: Survey<'a>) {
-        let name: Option<String> = self.selected().map(|report| report.project().name.clone());
+        let name: Option<String> = self.follow.take().or_else(|| self.selected().map(|report| report.project().name.clone()));
         // the columns there were stay until those of what is listed now are laid
         let places: Vec<Place> = mem::replace(&mut self.survey, survey).places;
         self.survey.places = places;
@@ -668,6 +693,9 @@ impl<'a> App<'a> {
             }
             return Action::None;
         }
+        if self.editing.is_some() {
+            return self.editing_key(key);
+        }
         if self.groups.is_some() {
             return self.groups_key(key);
         }
@@ -713,6 +741,7 @@ impl<'a> App<'a> {
                 self.log_scroll.follow();
             }
             KeyCode::Char('?') | KeyCode::F(1) => self.help = Some(Scroll::new()),
+            KeyCode::Char('e') => self.edit_selected(),
             KeyCode::Char('G') => {
                 let on: Option<String> = self.selected().and_then(|report| report.project().group.clone());
                 self.groups = Some(GroupList { on, naming: None });
@@ -1257,6 +1286,45 @@ impl<'a> App<'a> {
         action
     }
 
+    /// Put the cursor's project up to be changed.
+    fn edit_selected(&mut self) {
+        let Some(report) = self.selected() else { return };
+        let project: &Project = report.project();
+        // what its repository has, or without one what it would be cloned with
+        let remotes: Vec<(String, String)> = match &report.item.checkout {
+            Checkout::Ready { remotes, .. } => remotes.iter().map(|remote| (remote.name.clone(), remote.url.clone())).collect(),
+            _ => project.urls.iter().map(|(name, url)| (name.clone(), url.clone())).collect(),
+        };
+        let mut fields: Vec<Field> = vec![Field::text("name", project.name.as_str()), Field::text("group", project.group.as_deref().unwrap_or_default())];
+        for (name, url) in &remotes {
+            fields.extend([Field::text("remote", name.as_str()), Field::text("  its url", url.as_str())]);
+        }
+        fields.extend([Field::text("new remote", ""), Field::text("  its url", "")]);
+        let mut form = Form::new(format!("change {}", project.name), fields).min_width(FORM_MIN_W);
+        form.set_note(Some(FORM_NOTE.into()));
+        self.editing = Some(ProjectForm { project: project.name.clone(), form, group: project.group.clone(), remotes });
+    }
+
+    /// A key while a project is up to be changed.
+    fn editing_key(&mut self, key: KeyEvent) -> Action<'a> {
+        let Some(mut editing) = self.editing.take() else { return Action::None };
+        match editing.form.handle_key(key) {
+            FormAction::Cancel => self.toast.info("nothing changed"),
+            FormAction::Submit => match editing.read(self.config) {
+                Ok(edit) if edit.is_empty() => self.toast.info("nothing changed"),
+                // it stays up while it cannot be done, so that what was typed is not lost
+                Ok(_) if self.busy() => self.editing = Some(editing),
+                Ok(edit) => return Action::Edit(Change::Project(edit)),
+                Err((field, why)) => {
+                    editing.form.fail(field, why);
+                    self.editing = Some(editing);
+                }
+            },
+            _ => self.editing = Some(editing),
+        }
+        Action::None
+    }
+
     /// A change to the configuration files, unless something is under way that was begun with them as they are.
     fn edit(&mut self, change: Change) -> Action<'a> {
         match self.busy() {
@@ -1269,6 +1337,12 @@ impl<'a> App<'a> {
     pub fn edited(&mut self, change: &Change, made: Result<()>) {
         match made {
             Ok(()) => {
+                if let Change::Project(ProjectEdit { project, rename: Some(new), .. }) = change {
+                    self.follow = Some(new.clone());
+                    if self.marked.remove(project) {
+                        self.marked.insert(new.clone());
+                    }
+                }
                 self.toast.info(change.done());
                 self.log.info(format!("configuration: {}", change.done()));
             }
@@ -1413,6 +1487,47 @@ impl<'a> App<'a> {
                 _ = self.grid.cursor.nav(len).selectable(|i| matches!(rows.get(i), Some(Row::Project(_)))).key(key);
             }
         }
+    }
+}
+
+impl ProjectForm {
+    /// What the form changes, or the field that cannot be as it is and why.
+    fn read(&self, config: &Config) -> Result<ProjectEdit, (usize, String)> {
+        let text = |field: usize| self.form.text(field).trim().to_string();
+        let name: String = text(NAME_FIELD);
+        if name.is_empty() {
+            return Err((NAME_FIELD, "a project needs a name".to_string()));
+        }
+        if name != self.project && config.project(&name).is_some() {
+            return Err((NAME_FIELD, format!("there is a project {name} already")));
+        }
+        let group: Option<String> = Some(text(GROUP_FIELD)).filter(|group| !group.is_empty());
+
+        // the remotes there are, then the one that may be added: without a name it is removed, or not added
+        let mut now: Vec<RemoteEdit> = Vec::new();
+        for (i, was) in self.remotes.iter().map(Some).chain([None]).enumerate() {
+            let (name_field, url_field): (usize, usize) = (REMOTE_FIELDS + 2 * i, REMOTE_FIELDS + 2 * i + 1);
+            let (name, url): (String, String) = (text(name_field), text(url_field));
+            match (name.is_empty(), url.is_empty(), was) {
+                (true, false, None) => return Err((name_field, "the new remote needs a name".to_string())),
+                (true, _, _) => continue,
+                (false, true, _) => return Err((url_field, format!("{name} needs a URL"))),
+                (false, false, _) if now.iter().any(|other| other.name == name) => return Err((name_field, format!("two remotes cannot both be called {name}"))),
+                (false, false, _) => now.push(RemoteEdit { was: was.cloned(), name, url }),
+            }
+        }
+        let same = |edit: &RemoteEdit| edit.was.as_ref().is_some_and(|(name, url)| *name == edit.name && *url == edit.url);
+        let remotes: Option<RemoteEdits> = (now.len() != self.remotes.len() || !now.iter().all(same))
+            .then(|| RemoteEdits { before: self.remotes.iter().map(|(name, _)| name.clone()).collect(), now });
+        if let Some(Err(e)) = remotes.as_ref().map(RemoteEdits::steps) {
+            return Err((REMOTE_FIELDS, e.to_string()));
+        }
+        Ok(ProjectEdit {
+            rename: (name != self.project).then_some(name),
+            group: (group != self.group).then_some(group),
+            remotes,
+            project: self.project.clone(),
+        })
     }
 }
 
@@ -2106,6 +2221,47 @@ mod tests {
         assert!(app.toast.get().unwrap().1.contains("only an empty group"));
         _ = press(&mut app, KeyCode::Esc);
         assert!(app.groups.is_none());
+    }
+
+    #[test]
+    fn a_project_is_changed_from_its_form() {
+        let config = fake::config();
+        let state = State::default();
+        let mut app = App::new(&config, fake::survey(&config), &state);
+        _ = press(&mut app, KeyCode::Down);
+        _ = press(&mut app, KeyCode::Char('e'));
+        assert_eq!(on(&app), "alpha");
+        assert_eq!(press(&mut app, KeyCode::Enter), Action::None, "as it is: nothing to do");
+        assert_eq!((app.editing.is_none(), app.toast.get().unwrap().1), (true, "nothing changed"));
+
+        // another name, no group, the second remote away, and a new one without its URL
+        _ = press(&mut app, KeyCode::Char('e'));
+        type_in(&mut app, "2");
+        _ = press(&mut app, KeyCode::Tab);
+        (0..5).for_each(|_| _ = press(&mut app, KeyCode::Backspace));
+        (0..3).for_each(|_| _ = press(&mut app, KeyCode::Tab));
+        (0..6).for_each(|_| _ = press(&mut app, KeyCode::Backspace));
+        (0..2).for_each(|_| _ = press(&mut app, KeyCode::Tab));
+        type_in(&mut app, "work");
+        assert_eq!(press(&mut app, KeyCode::Enter), Action::None);
+        // the field that is wrong has the cursor
+        assert_eq!(app.editing.as_ref().unwrap().form.error(), Some("work needs a URL"));
+        type_in(&mut app, "git@git.example.org:team/alpha.git");
+        let Action::Edit(Change::Project(edit)) = press(&mut app, KeyCode::Enter) else { panic!("no change") };
+        assert_eq!((edit.project.as_str(), edit.rename.as_deref(), &edit.group), ("alpha", Some("alpha2"), &Some(None)));
+        let remotes = edit.remotes.unwrap();
+        assert_eq!(remotes.before, ["origin", "backup"]);
+        let now: Vec<(&str, bool)> = remotes.now.iter().map(|edit| (edit.name.as_str(), edit.was.is_some())).collect();
+        assert_eq!(now, [("origin", true), ("work", false)]);
+
+        // a name another project has
+        _ = press(&mut app, KeyCode::Char('e'));
+        (0..5).for_each(|_| _ = press(&mut app, KeyCode::Backspace));
+        type_in(&mut app, "beta");
+        assert_eq!(press(&mut app, KeyCode::Enter), Action::None);
+        assert_eq!(app.editing.as_ref().unwrap().form.error(), Some("there is a project beta already"));
+        _ = press(&mut app, KeyCode::Esc);
+        assert!(app.editing.is_none());
     }
 
     #[test]
