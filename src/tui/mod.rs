@@ -176,6 +176,7 @@ pub fn run(base: &Config, state: &State, state_error: Option<String>, no_prompt:
                             app.config = laid(base, state);
                             outdated = true;
                         }
+                        Action::Look(look) => app.show(look.page()),
                         Action::None => {}
                     }
                 }

@@ -102,6 +102,8 @@ read again every half a minute, and on `r`.
 | `a` | hidden and skipped projects too |
 | `d`, `Enter` | the project's pane |
 | `t` | what has changed in the project's work tree, as `git status --short` lists it |
+| `D` | the changes themselves, as `git diff` has them; on a host's column the commits the branch and the remote there lack of each other's, and what differs |
+| `z` | what is stashed in the project, and the paths of each stash |
 | `r` | read the repositories again |
 | `f` | fetch the project's remotes; on a host's column only its remote there |
 | `F` | fetch every remote of every project listed |

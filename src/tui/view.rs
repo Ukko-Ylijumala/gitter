@@ -24,6 +24,7 @@ use super::app::{App, Col, Dialog, Diverged, Errand, Row, columns};
 use crate::{
     config::{Project, Role},
     inventory::{Checkout, Place, RemoteInfo},
+    look::{Mark, Page},
     paths::abbreviate_home,
     report::{NONE, Report, against, age, ago, committed},
     status::{Against, Branch, Change, Standing, Status},
@@ -58,6 +59,7 @@ static MIRROR_MARK: &str = " m";
 /// How many of the paths changed the pane lists; the rest are in the list `t` puts up.
 const CHANGES_SHOWN: usize = 8;
 static CHANGES_KEYS: &str = "↑ ↓ scroll · Esc closes";
+static PAGE_KEYS: &str = "↑ ↓ PgUp PgDn scroll · ← → sideways · Esc closes";
 /// Before a remote's URL, on the line under its name.
 static URL_INDENT: &str = "    ";
 
@@ -73,6 +75,9 @@ const GROUP: Style = Style::new().fg(Color::Blue).add_modifier(Modifier::BOLD);
 const BADGE: Style = Style::new().fg(Color::Black).bg(Color::Cyan);
 const BUSY: Style = Style::new().fg(Color::Black).bg(Color::Yellow);
 const LABEL: Style = Style::new().fg(Color::DarkGray);
+
+/// What the lines above the hunks of a file's diff begin with.
+const DIFF_HEADS: [&str; 4] = ["diff --git ", "index ", "--- ", "+++ "];
 
 /// Under a plan, and under the question of a diverged branch.
 static PLAN_KEYS: &str = "Enter go · p with or without the pushes · Esc not now";
@@ -114,6 +119,9 @@ static HELP: &str = "\
  a               hidden and skipped projects too
  d  Enter        the project's pane
  t               what has changed in the project's work tree, a path a line as git status --short has them
+ D               the changes themselves, as git diff has them; on a host's column the commits the branch and
+                   the remote there lack of each other's, and what differs between the two
+ z               what is stashed in the project, and the paths of each stash
  r               look at the repositories again
  f               fetch the project's remotes; on a host's column only its remote there
  F               fetch every remote of every project listed
@@ -192,6 +200,10 @@ pub fn draw(frame: &mut Frame, app: &mut App, now: SystemTime) {
         if let Some(scroll) = &mut app.changes {
             frame.render_stateful_widget(popup, frame.area(), scroll);
         }
+    }
+    if let Some((page, scroll)) = &mut app.page {
+        let popup = HelpPopup::new(page_text(page)).title(page.title.as_str()).style(Color::Yellow).footer(PAGE_KEYS);
+        frame.render_stateful_widget(popup, frame.area(), scroll);
     }
     match &mut app.dialog {
         Some(Dialog::Plan { errand, plans, scroll }) => {
@@ -519,6 +531,28 @@ fn change_line(change: &Change) -> Line<'static> {
     ])
 }
 
+/// A line of a diff in the colours git gives it, by what it begins with.
+fn diff_style(line: &str) -> Style {
+    match line {
+        _ if DIFF_HEADS.iter().any(|head| line.starts_with(head)) => BOLD,
+        _ if line.starts_with("@@") => BEHIND,
+        _ if line.starts_with('+') => GOOD,
+        _ if line.starts_with('-') => BAD,
+        _ => Style::new(),
+    }
+}
+
+/// What a closer look found, a line as what it is marked.
+fn page_text(page: &Page) -> Text<'static> {
+    let line = |(mark, text): &(Mark, String)| match mark {
+        Mark::Heading => Line::styled(text.clone(), GROUP),
+        Mark::Entry => Line::raw(format!("  {text}")),
+        Mark::Diff => Line::styled(text.clone(), diff_style(text)),
+        Mark::Note => Line::styled(format!("  {text}"), DIM),
+    };
+    Text::from(page.lines.iter().map(line).collect::<Vec<Line>>())
+}
+
 /// What has changed in the work tree of `report`, a path a line.
 fn changes_text(report: &Report) -> Text<'static> {
     let changes: &[Change] = report.standing().map_or(&[], |status| &status.local.changes);
@@ -836,6 +870,26 @@ mod tests {
         assert!(line_with(&screen, "ssh asks").contains("┌ ssh asks, and what is typed is not shown "));
         assert!(line_with(&screen, "Enter passphrase").contains("│ Enter passphrase for key 'k':"));
         assert!(!screen.iter().any(|line| line.contains("hunter2")), "{screen:#?}");
+    }
+
+    #[test]
+    fn a_closer_look_is_drawn_over_it_all_and_scrolls() {
+        let config = fake::config();
+        let state = State::default();
+        let mut app = App::new(&config, fake::survey(&config), &state);
+        let mut lines: Vec<(Mark, String)> = vec![(Mark::Heading, "not staged".to_string()), (Mark::Diff, "+a line added".to_string())];
+        lines.extend((0..40).map(|i| (Mark::Diff, format!(" line {i}"))));
+        lines.push((Mark::Note, "the last of it".to_string()));
+        app.show(Ok(Page { title: "beta: what has changed in the work tree".to_string(), lines }));
+        let screen = render(&mut app, 130, 20);
+        assert!(line_with(&screen, "┌ beta").contains("┌ beta: what has changed in the work tree ─"), "{screen:#?}");
+        assert!(line_with(&screen, "a line added").contains("│ +a line added"));
+        assert!(!screen.iter().any(|line| line.contains("the last of it")));
+        press(&mut app, KeyCode::End);
+        let screen = render(&mut app, 130, 20);
+        assert!(line_with(&screen, "the last").contains("the last of it"));
+        press(&mut app, KeyCode::Esc);
+        assert!(app.page.is_none());
     }
 
     #[test]

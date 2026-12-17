@@ -9,7 +9,7 @@ draws or touches a repository: what is to be done to one is handed to
 the loop as an [Action].
 */
 
-use anyhow::Error;
+use anyhow::{Error, Result};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use minitui::{
     Column, Filter, FilterOutcome, GridState, LineEditor, LogBuffer, LogLevel, LogScroll, Scroll, Sort, Toast, Width, is_ctrl_c,
@@ -28,6 +28,7 @@ use crate::{
     askpass::Question,
     config::{Config, OnDiverged, Project, Role},
     inventory::{self, Checkout, Place, RemoteInfo, role_of},
+    look::{Look, Page, What},
     report::{Report, Survey, against},
     state::State,
     status::{Against, Standing},
@@ -81,6 +82,8 @@ pub enum Action<'a> {
     Stop,
     /// Something was toggled that the configuration is read with: read it again.
     Reconfigure,
+    /// Take a closer look at a project, to be [shown](App::show).
+    Look(Look<'a>),
 }
 
 /// A sync that was asked for: of which projects, and how far it goes.
@@ -159,6 +162,8 @@ pub struct App<'a> {
     pub help: Option<Scroll>,
     /// The list of what has changed in the selected project's work tree, when it is up.
     pub changes: Option<Scroll>,
+    /// A closer look at a project, when one is up.
+    pub page: Option<(Page, Scroll)>,
     pub toast: Toast,
     /// Whether the repositories are being looked at again.
     pub reading: bool,
@@ -284,6 +289,7 @@ impl<'a> App<'a> {
             detail: true,
             help: None,
             changes: None,
+            page: None,
             toast: Toast::new().ttl(TOAST_TTL),
             reading: false,
             state,
@@ -515,6 +521,55 @@ impl<'a> App<'a> {
         }
     }
 
+    /// The work tree of the cursor's project; on a host's column its branch against the remote there.
+    fn look_closer(&mut self) -> Action<'a> {
+        let Some(report) = self.selected() else { return Action::None };
+        let project: &'a Project = report.project();
+        let name: &str = &project.name;
+        let Some(status) = report.standing() else {
+            self.toast.info(format!("{name}: no work tree here to look at"));
+            return Action::None;
+        };
+        let what: What = match self.remote_at_cursor() {
+            None if status.local.dirty() == 0 => {
+                self.toast.info(format!("{name}: nothing changed in its work tree"));
+                return Action::None;
+            }
+            None => What::Tree,
+            Some(remote) => match status.head().zip(remote).and_then(|(head, remote)| Some((head, against(head, &remote.name)?))) {
+                Some((head, there)) if there.standing != Standing::Absent => What::Sides { branch: head.name.clone(), against: there.clone() },
+                _ => {
+                    self.toast.info(format!("{name}: no branch there to look at this one against"));
+                    return Action::None;
+                }
+            },
+        };
+        Action::Look(Look { project, what })
+    }
+
+    /// What is stashed in the cursor's project.
+    fn look_at_stashes(&mut self) -> Action<'a> {
+        let Some(report) = self.selected() else { return Action::None };
+        let project: &'a Project = report.project();
+        match report.standing().map(|status| status.local.stashes) {
+            Some(0) => self.toast.info(format!("{}: nothing is stashed", project.name)),
+            Some(_) => return Action::Look(Look { project, what: What::Stashes }),
+            None => self.toast.info(format!("{}: no work tree here to look at", project.name)),
+        }
+        Action::None
+    }
+
+    /// Put what a closer look found up, or say why there is nothing.
+    pub fn show(&mut self, looked: Result<Page>) {
+        match looked {
+            Ok(page) => self.page = Some((page, Scroll::new())),
+            Err(e) => {
+                self.toast.error("that could not be looked at: see the log");
+                self.log.error(format!("{e:#}"));
+            }
+        }
+    }
+
     /* ===== keys ============================================================ */
 
     /// One key.
@@ -536,6 +591,16 @@ impl<'a> App<'a> {
         if let Some(scroll) = &mut self.changes {
             match key.code {
                 KeyCode::Esc | KeyCode::Char('q' | 't') | KeyCode::Enter => self.changes = None,
+                _ => _ = scroll.key(key),
+            }
+            return Action::None;
+        }
+        if let Some((_, scroll)) = &mut self.page {
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('q' | 'D' | 'z') | KeyCode::Enter => self.page = None,
+                KeyCode::Char('j') => _ = scroll.by(1),
+                KeyCode::Char('k') => _ = scroll.by(-1),
+                KeyCode::Left | KeyCode::Right => _ = scroll.key_sideways(key),
                 _ => _ = scroll.key(key),
             }
             return Action::None;
@@ -583,6 +648,8 @@ impl<'a> App<'a> {
             }
             KeyCode::Char('?') | KeyCode::F(1) => self.help = Some(Scroll::new()),
             KeyCode::Char('t') => self.list_changes(),
+            KeyCode::Char('D') => return self.look_closer(),
+            KeyCode::Char('z') => return self.look_at_stashes(),
             KeyCode::Char('/') => self.filter.start(),
             KeyCode::Esc if self.filter.is_active() => {
                 self.filter.clear();
@@ -1765,6 +1832,32 @@ mod tests {
         assert_eq!(on(&app), "beta", "the table does not move under it");
         _ = press(&mut app, KeyCode::Esc);
         assert!(app.changes.is_none());
+    }
+
+    #[test]
+    fn a_closer_look_is_of_the_work_tree_or_of_the_branch_against_the_remote_under_the_cursor() {
+        let config = fake::config();
+        let state = State::default();
+        let mut app = App::new(&config, fake::survey(&config), &state);
+        assert_eq!(press(&mut app, KeyCode::Char('D')), Action::None, "gamma is clean");
+        assert_eq!(press(&mut app, KeyCode::Char('z')), Action::None, "and has no stash");
+        assert_eq!(app.toast.get().unwrap().1, "gamma: nothing is stashed");
+
+        // gamma is behind its remote on the second host
+        (0..5).for_each(|_| _ = press(&mut app, KeyCode::Right));
+        let Action::Look(look) = press(&mut app, KeyCode::Char('D')) else { panic!("no look: {:?}", app.toast.get()) };
+        let What::Sides { branch, against } = &look.what else { panic!("{look:?}") };
+        assert_eq!((look.project.name.as_str(), branch.as_str(), against.standing), ("gamma", "master", Standing::Behind(4)));
+        // and has no remote on the first
+        _ = press(&mut app, KeyCode::Left);
+        assert_eq!(press(&mut app, KeyCode::Char('D')), Action::None);
+
+        // off the hosts' columns it is the work tree
+        (0..4).for_each(|_| _ = press(&mut app, KeyCode::Left));
+        _ = press(&mut app, KeyCode::Down);
+        _ = press(&mut app, KeyCode::Down);
+        let Action::Look(look) = press(&mut app, KeyCode::Char('D')) else { panic!("no look") };
+        assert_eq!((on(&app), look.what), ("beta", What::Tree));
     }
 
     #[test]

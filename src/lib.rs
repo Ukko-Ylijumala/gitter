@@ -17,6 +17,7 @@ pub mod fetch;
 pub mod git;
 pub mod giturl;
 pub mod inventory;
+pub mod look;
 pub mod net;
 pub mod par;
 pub mod paths;
