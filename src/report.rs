@@ -13,6 +13,7 @@ use timesince::DurationFormat;
 
 use crate::{
     config::{Config, Project, Role},
+    drift::{self, Drift},
     inventory::{Checkout, Item, Place, RemoteInfo, columns, survey},
     par::par_map,
     status::{Against, Branch, Status, status},
@@ -74,6 +75,15 @@ impl<'a> Report<'a> {
             Some(Ok(status)) => status.needs_attention(),
             Some(Err(_)) => true,
             None => matches!(self.item.checkout, Checkout::Broken(_)),
+        }
+    }
+
+    /// The remotes its repository and the configuration do not agree on; none of a project that is not a repository here.
+    pub fn drift(&self) -> Vec<Drift> {
+        let remotes: Vec<(&str, &str)> = self.item.checkout.remotes().iter().map(|remote| (remote.name.as_str(), remote.url.as_str())).collect();
+        match self.item.checkout {
+            Checkout::Ready { .. } => drift::of(self.item.project, &remotes),
+            _ => Vec::new(),
         }
     }
 

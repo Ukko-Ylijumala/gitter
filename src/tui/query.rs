@@ -58,6 +58,8 @@ pub enum Flag {
     Missing,
     Hidden,
     Held,
+    /// Remotes in its repository that are not the ones the configuration has URLs for.
+    Drift,
 }
 
 impl Scope {
@@ -93,6 +95,7 @@ impl Flag {
             Self::Missing => matches!(report.item.checkout, Checkout::Missing) && !report.project().skip,
             Self::Hidden => report.project().hidden,
             Self::Held => report.project().hold,
+            Self::Drift => !report.project().urls.is_empty() && !report.drift().is_empty(),
         }
     }
 }
@@ -173,6 +176,7 @@ mod tests {
         assert_eq!(left("is:missing"), ["epsilon"]);
         assert_eq!(left("is:hidden"), ["delta"]);
         assert!(left("is:stashed").is_empty() && left("is:busy").is_empty() && left("is:held").is_empty());
+        assert!(left("is:drift").is_empty(), "what the configuration has no URL for is the repository's to say");
     }
 
     #[test]

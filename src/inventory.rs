@@ -10,6 +10,7 @@ remote.
 
 use crate::{
     config::{Config, Project, Role},
+    drift,
     git::{self, Remote},
     giturl::RemoteUrl,
 };
@@ -120,12 +121,16 @@ pub fn survey<'a>(config: &Config, project: &'a Project) -> Item<'a> {
     let upstream: Option<String> = branch.as_deref().and_then(|branch| git::upstream_remote(&project.path, branch));
     let roles: Vec<Role> = names.iter().map(|name| role_of(project, name, upstream.as_deref(), &names)).collect();
 
-    let warnings: Vec<String> = project
+    let mut warnings: Vec<String> = project
         .remote
         .keys()
         .filter(|name| !found.iter().any(|remote| remote.name == **name))
         .map(|name| format!("{}: remote.{name} is given a role, but the repository has no such remote", project.name))
         .collect();
+    let pairs: Vec<(&str, &str)> = found.iter().map(|remote| (remote.name.as_str(), remote.url.as_str())).collect();
+    if drift::differs(project, &pairs) {
+        warnings.push(format!("{}: the remotes of its repository are not the ones the configuration has", project.name));
+    }
 
     let remotes: Vec<RemoteInfo> = found
         .into_iter()

@@ -14,6 +14,7 @@ pub mod args;
 pub mod askpass;
 pub mod branch;
 pub mod config;
+pub mod drift;
 pub mod edit;
 pub mod fetch;
 pub mod git;

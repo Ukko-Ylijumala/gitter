@@ -23,6 +23,7 @@ use strum::IntoEnumIterator;
 use super::app::{App, Col, Dialog, Diverged, Errand, Row, TagList, columns};
 use crate::{
     config::{Project, Role},
+    drift::Drift,
     branch::Listed,
     tag::Listed as Tagged,
     inventory::{Checkout, Place, RemoteInfo},
@@ -60,9 +61,12 @@ static FAILED_MARK: &str = "✗ ";
 static MIRROR_MARK: &str = " m";
 /// How many of the paths changed the pane lists; the rest are in the list `t` puts up.
 const CHANGES_SHOWN: usize = 8;
+/// How wide what says which side has a remote is: `only in the configuration`.
+const LOCATION_W: usize = 25;
 static CHANGES_KEYS: &str = "↑ ↓ scroll · Esc closes";
 static BRANCHES_KEYS: &str = "↑ ↓ choose · Enter switch to it · n a new one, from here · Esc closes";
 static TAGS_KEYS: &str = "↑ ↓ scroll · c ask the remotes again · p push what they lack · Esc closes";
+static DRIFT_KEYS: &str = "c the configuration takes what the repository has · r the repository is given what the configuration has · Esc neither";
 static GROUPS_KEYS: &str = "↑ ↓ choose · n new · r rename · x remove, when empty · Ctrl-↑ Ctrl-↓ move · Esc closes";
 static PAGE_KEYS: &str = "↑ ↓ PgUp PgDn scroll · ← → sideways · Esc closes";
 /// Before a remote's URL, on the line under its name.
@@ -124,7 +128,7 @@ static HELP: &str = "\
  Backspace       no project marked, and the cursor on no column
 
  /               filter; Enter keeps it, Esc drops it. A word: in the name, group, branch or path
-                   is:dirty  is:attention  is:ahead  is:behind  is:diverged  is:lagging  is:missing  is:clean
+                   is:dirty  is:attention  is:ahead  is:behind  is:diverged  is:lagging  is:missing  is:clean  is:drift
                    g:GROUP  h:HOST  b:BRANCH
  s               sort by the column; again turns it round
  S               the order of the configuration
@@ -151,6 +155,8 @@ static HELP: &str = "\
  C               clone every project listed that is not here
  T               the project's tags, and which of them each remote has: asked of the remotes then. p pushes
                    the ones a remote lacks, when that is agreed to; one it has as something else is left
+ R               where the remotes of the project's repository are not the ones the configuration has URLs
+                   for: the configuration takes the repository's, or the repository is given what it lacks
  b               the project's branches, its own and those only a remote has: Enter switches to one, n makes a
                    new one. What git would write over stays, and the branch with it
  e               the project's name, its group, whether it is hidden, and its remotes, to be changed: in the
@@ -253,6 +259,10 @@ pub fn draw(frame: &mut Frame, app: &mut App, now: SystemTime) {
         };
         let popup = HelpPopup::new(tags_text(list, now)).title(title).style(Color::Yellow).footer(footer);
         frame.render_stateful_widget(popup, frame.area(), &mut list.scroll);
+    }
+    if let Some(list) = &app.drift {
+        let title: String = format!("{}: its remotes, here and in the configuration", list.project.name);
+        frame.render_widget(HelpPopup::new(drift_text(&list.drifts)).title(title).style(Color::Yellow).footer(DRIFT_KEYS), frame.area());
     }
     if let Some(list) = &app.groups {
         let popup = HelpPopup::new(groups_text(&app.group_names(), list.on.as_deref())).title("groups").style(Color::Yellow).footer(GROUPS_KEYS);
@@ -629,6 +639,26 @@ fn branches_text(listed: &[Listed], at: usize, now: SystemTime) -> Text<'static>
     Text::from(listed.iter().enumerate().map(line).collect::<Vec<Line>>())
 }
 
+/// The remotes a repository and the configuration do not agree on, each with which of them has it, and where.
+fn drift_text(drifts: &[Drift]) -> Text<'static> {
+    let name_w: usize = drifts.iter().map(|drift| drift.name().chars().count()).max().unwrap_or(0);
+    let line = |name: &str, word: &'static str, style: Style, url: &str| {
+        Line::from(vec![Span::raw(format!("  {name:<name_w$}  ")), Span::styled(format!("{word:<LOCATION_W$}  "), style), Span::styled(url.to_string(), DIM)])
+    };
+    let mut lines: Vec<Line> = Vec::new();
+    for drift in drifts {
+        match drift {
+            Drift::Unwritten { name, url } => lines.push(line(name, "only in the repository", AHEAD, url)),
+            Drift::Unmade { name, url } => lines.push(line(name, "only in the configuration", BEHIND, url)),
+            Drift::Moved { name, here, written } => {
+                lines.push(line(name, "in the repository", ABSENT, here));
+                lines.push(line("", "in the configuration", ABSENT, written));
+            }
+        }
+    }
+    Text::from(lines)
+}
+
 /// What the pushes of tags `pushes` are of: how many to which remote.
 fn tag_pushes(pushes: &[Job]) -> String {
     let of = |job: &Job| match &job.op {
@@ -854,7 +884,7 @@ mod tests {
         state::State,
         sweep::{Event, Kind},
         tui::{
-            app::{Action, Asked},
+            app::{Action, Asked, DriftList},
             fake,
         },
     };
@@ -1151,6 +1181,27 @@ mod tests {
         assert!(line_with(&screen, "  old ").contains("only on origin"), "{screen:#?}");
         press(&mut app, KeyCode::Char('p'));
         assert!(render(&mut app, 130, 20).iter().any(|line| line.contains("push 1 tag to origin?")));
+    }
+
+    #[test]
+    fn remotes_that_differ_are_listed_with_which_side_has_them() {
+        let config = fake::config();
+        let state = State::default();
+        let mut app = App::new(&config, fake::survey(&config), &state);
+        let at = |name: &str, host: &str| (name.to_string(), format!("git@{host}:alice/gamma.git"));
+        let ((origin, here), (_, written), (work, there)) = (at("origin", "example.com"), at("origin", "git.example.org"), at("work", "git.example.org"));
+        let drifts = vec![
+            Drift::Moved { name: origin, here, written },
+            Drift::Unmade { name: work, url: there },
+            Drift::Unwritten { name: "backup".to_string(), url: "/srv/git/gamma.git".to_string() },
+        ];
+        app.drift = Some(DriftList { project: &config.projects[0], drifts });
+        let screen = render(&mut app, 140, 20);
+        assert!(screen.iter().any(|line| line.contains("gamma: its remotes, here and in the configuration ─")), "{screen:#?}");
+        assert!(line_with(&screen, "in the repository ").contains("  origin  in the repository          git@example.com:alice/gamma.git"), "{screen:#?}");
+        assert!(line_with(&screen, "  in the configuration").contains("          in the configuration       git@git.example.org:alice/gamma.git"), "{screen:#?}");
+        assert!(line_with(&screen, "only in the configuration").contains("  work    only in the configuration  git@git.example.org"), "{screen:#?}");
+        assert!(line_with(&screen, "  backup ").contains("only in the repository     /srv/git/gamma.git"), "{screen:#?}");
     }
 
     #[test]

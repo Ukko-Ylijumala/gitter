@@ -30,6 +30,7 @@ use crate::{
     branch::{Listed, Target},
     giturl::RemoteUrl,
     config::{Config, OnDiverged, Project, Role},
+    drift::{Drift, Side},
     edit::{Addition, Change, ProjectEdit, RemoteEdit, RemoteEdits},
     paths::abbreviate_home,
     inventory::{self, Checkout, Place, RemoteInfo, role_of},
@@ -193,6 +194,13 @@ pub struct TagList<'a> {
     pub pushing: Option<Vec<Job<'a>>>,
 }
 
+/// What a project's repository and the configuration do not agree on of its remotes, up for one to be given the other's.
+#[derive(Debug)]
+pub struct DriftList<'a> {
+    pub project: &'a Project,
+    pub drifts: Vec<Drift>,
+}
+
 /// A project to be added, as far as it is typed.
 #[derive(Debug)]
 pub struct AddForm {
@@ -264,6 +272,8 @@ pub struct App<'a> {
     pub branches: Option<BranchList<'a>>,
     /// The tags of the cursor's project, when they are up.
     pub tags: Option<TagList<'a>>,
+    /// Where the remotes of the cursor's project are not the configuration's, when that is up.
+    pub drift: Option<DriftList<'a>>,
     /// A closer look at a project, when one is up.
     pub page: Option<(Page, Scroll)>,
     pub toast: Toast,
@@ -453,6 +463,7 @@ impl<'a> App<'a> {
             groups: None,
             branches: None,
             tags: None,
+            drift: None,
             page: None,
             toast: Toast::new().ttl(TOAST_TTL),
             reading: false,
@@ -782,6 +793,35 @@ impl<'a> App<'a> {
         }
     }
 
+    /// Put up what the repository of the cursor's project and the configuration do not agree on of its remotes.
+    fn compare_remotes(&mut self) {
+        let Some(report) = self.selected() else { return };
+        let project: &'a Project = report.project();
+        let drifts: Vec<Drift> = report.drift();
+        match (&report.item.checkout, drifts.is_empty()) {
+            (Checkout::Ready { .. }, false) => self.drift = Some(DriftList { project, drifts }),
+            (Checkout::Ready { .. }, true) => self.toast.info(format!("{}: its remotes are the ones the configuration has", project.name)),
+            _ => self.toast.info(format!("{}: no repository here to have remotes", project.name)),
+        }
+    }
+
+    /// A key while that is up: one side is given what the other has, or neither.
+    fn drift_key(&mut self, key: KeyEvent) -> Action<'a> {
+        let Some(list) = self.drift.take() else { return Action::None };
+        let project: String = list.project.name.clone();
+        match key.code {
+            KeyCode::Char('c') => return self.edit(Change::Remotes { project, from: Side::Repository }),
+            KeyCode::Char('r') if list.drifts.iter().any(|drift| drift.step().is_some()) => {
+                return self.edit(Change::Remotes { project, from: Side::Configuration });
+            }
+            KeyCode::Char('r') => self.toast.info(format!("{project}: the configuration has nothing its repository lacks, and nothing is removed from that")),
+            KeyCode::Esc | KeyCode::Char('q' | 'R') => return Action::None,
+            _ => {}
+        }
+        self.drift = Some(list);
+        Action::None
+    }
+
     /// The tags of the cursor's project are asked for.
     fn list_tags(&mut self) -> Action<'a> {
         let Some(report) = self.selected() else { return Action::None };
@@ -995,6 +1035,9 @@ impl<'a> App<'a> {
         if self.tags.is_some() {
             return self.tags_key(key);
         }
+        if self.drift.is_some() {
+            return self.drift_key(key);
+        }
         if self.dialog.is_some() {
             return self.dialog_key(key);
         }
@@ -1045,6 +1088,7 @@ impl<'a> App<'a> {
             KeyCode::Char('?') | KeyCode::F(1) => self.help = Some(Scroll::new()),
             KeyCode::Char('b') => return self.list_branches(),
             KeyCode::Char('T') => return self.list_tags(),
+            KeyCode::Char('R') => self.compare_remotes(),
             KeyCode::Char('e') => self.edit_selected(),
             KeyCode::Char('A') => self.add_project(),
             KeyCode::Char('G') => {
@@ -2853,6 +2897,31 @@ mod tests {
         assert!(app.toast.get().unwrap().1.contains("no remote lacks a tag"));
         assert_eq!(press(&mut app, KeyCode::Esc), Action::None);
         assert!(app.tags.is_none());
+    }
+
+    #[test]
+    fn remotes_that_are_not_the_configurations_are_put_up_for_one_side_to_take_the_others() {
+        let config = fake::config();
+        let state = State::default();
+        let mut app = App::new(&config, fake::survey(&config), &state);
+        assert_eq!(press(&mut app, KeyCode::Char('R')), Action::None);
+        let list = app.drift.as_ref().unwrap();
+        assert_eq!((list.project.name.as_str(), list.drifts.len()), ("gamma", 1));
+        assert!(matches!(&list.drifts[0], Drift::Unwritten { name, .. } if name == "origin"), "the configuration has no URL for it");
+
+        // nothing is removed from a repository, so there is nothing to give this one
+        assert_eq!(press(&mut app, KeyCode::Char('r')), Action::None);
+        assert!(app.drift.is_some() && app.toast.get().unwrap().1.contains("nothing its repository lacks"));
+        assert_eq!(press(&mut app, KeyCode::Char('c')), Action::Edit(Change::Remotes { project: "gamma".to_string(), from: Side::Repository }));
+        assert!(app.drift.is_none());
+
+        _ = press(&mut app, KeyCode::Char('R'));
+        assert_eq!(press(&mut app, KeyCode::Esc), Action::None);
+        assert!(app.drift.is_none());
+        // a project that is not on this machine has nothing to compare
+        _ = press(&mut app, KeyCode::End);
+        assert_eq!(press(&mut app, KeyCode::Char('R')), Action::None);
+        assert!(app.drift.is_none() && app.toast.get().unwrap().1.contains("no repository here"));
     }
 
     #[test]

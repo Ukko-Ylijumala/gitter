@@ -35,7 +35,8 @@ use toml_edit::{DocumentMut, InlineTable, Item, Table, Value};
 
 use crate::{
     config::{Config, NewProject, Project, Urls, gap_after, render_project},
-    git::{self, git},
+    drift::{self, Drift, Side},
+    git::{self, Remote, git},
     giturl::{RemoteUrl, Transport},
     paths::{abbreviate_home, expand_home},
     scan::sources,
@@ -84,6 +85,12 @@ pub enum Change {
     AddProject(Addition),
     /// A project to stand before another or after it.
     MoveProject { name: String, other: String, before: bool },
+    /**
+    The remotes of a project's repository and the ones the configuration
+    has, made the same: what `from` has given to the other. The
+    repository is given what it lacks and nothing is taken from it.
+    */
+    Remotes { project: String, from: Side },
 }
 
 /// A remote of a project as its editor leaves it.
@@ -197,6 +204,7 @@ impl Change {
                 let place: Place = if *before { Place::Before(other) } else { Place::After(other) };
                 files.shift(Kind::Project, name, place)?;
             }
+            Self::Remotes { project, from } => reconcile(config, &mut files, project, *from)?,
         }
         files.save()
     }
@@ -213,6 +221,8 @@ impl Change {
             Self::AddProject(new) => format!("{} added", new.name.as_deref().unwrap_or(&new.from)),
             Self::MoveProject { name, other, before: true } => format!("{name} moved before {other}"),
             Self::MoveProject { name, other, before: false } => format!("{name} moved after {other}"),
+            Self::Remotes { project, from: Side::Repository } => format!("{project}: the configuration has its repository's remotes now"),
+            Self::Remotes { project, from: Side::Configuration } => format!("{project}: its repository has the remotes the configuration says"),
             Self::Project(edit) => match &edit.rename {
                 Some(new) => format!("{} changed, and is now {new}", edit.project),
                 None => format!("{} changed", edit.project),
@@ -360,11 +370,7 @@ impl ProjectEdit {
         let steps: Vec<RemoteStep> = match &self.remotes {
             Some(remotes) => {
                 let steps: Vec<RemoteStep> = remotes.steps()?;
-                match Urls::of(remotes.urls(&project.urls)) {
-                    None => files.unset(Kind::Project, name, URL_KEY)?,
-                    Some(Urls::One(url)) => files.set(Kind::Project, name, URL_KEY, url)?,
-                    Some(Urls::Named(urls)) => files.set(Kind::Project, name, URL_KEY, urls.into_iter().collect::<InlineTable>())?,
-                }
+                files.set_urls(name, remotes.urls(&project.urls))?;
                 for step in &steps {
                     match step {
                         RemoteStep::Remove(old) => files.rename_role(name, old, None)?,
@@ -386,6 +392,35 @@ impl ProjectEdit {
             apply(&project.path, &steps)?;
         }
         Ok(())
+    }
+}
+
+/**
+Make the remotes of the project called `name` the same in its repository
+and in `files`, which are not written here: what `from` has is given to
+the other.
+*/
+fn reconcile(config: &Config, files: &mut Files, name: &str, from: Side) -> Result<()> {
+    let project = config.project(name).ok_or_else(|| anyhow!("no project {name:?} in the configuration"))?;
+    let found: Vec<Remote> = git::remotes(&project.path).with_context(|| format!("{name}: no repository on this machine to have remotes"))?;
+    match from {
+        Side::Repository => {
+            if found.is_empty() {
+                bail!("{name}: its repository has no remote, and the configuration would be left with nowhere to clone it from");
+            }
+            // in the order they are written in, then the rest: the first is the one cloned from
+            let of = |name: &String| found.iter().find(|remote| remote.name == *name).map(|remote| (name.clone(), remote.url.clone()));
+            let mut urls: IndexMap<String, String> = project.urls.keys().filter_map(of).collect();
+            for remote in &found {
+                urls.entry(remote.name.clone()).or_insert_with(|| remote.url.clone());
+            }
+            files.set_urls(name, urls)
+        }
+        Side::Configuration => {
+            let remotes: Vec<(&str, &str)> = found.iter().map(|remote| (remote.name.as_str(), remote.url.as_str())).collect();
+            let steps: Vec<RemoteStep> = drift::of(project, &remotes).iter().filter_map(Drift::step).collect();
+            apply(&project.path, &steps)
+        }
     }
 }
 
@@ -446,6 +481,15 @@ impl Files {
             }
         }
         Ok(config)
+    }
+
+    /// Write `urls`, by the names of their remotes, as the URLs of the project called `name`: none, and it has no such key.
+    fn set_urls(&mut self, name: &str, urls: IndexMap<String, String>) -> Result<()> {
+        match Urls::of(urls) {
+            None => self.unset(Kind::Project, name, URL_KEY),
+            Some(Urls::One(url)) => self.set(Kind::Project, name, URL_KEY, url),
+            Some(Urls::Named(urls)) => self.set(Kind::Project, name, URL_KEY, urls.into_iter().collect::<InlineTable>()),
+        }
     }
 
     /// Whether any file has a table of `kind` called `name`.
@@ -790,7 +834,7 @@ fn write(path: &Path, text: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{config::Role, testrepo::Rig};
+    use crate::{config::Role, inventory::survey, testrepo::Rig};
     use std::os::unix::fs::symlink;
     use tempfile::{TempDir, tempdir};
 
@@ -1014,6 +1058,46 @@ url = \"git@example.com:alice/foo.git\"
         assert!(Change::Project(ProjectEdit { project: "foo2".to_string(), remotes: Some(bad), ..ProjectEdit::default() }).make(&config).is_err());
         assert_eq!(fs::read_to_string(&file).unwrap(), before);
         assert_eq!(git::remotes(rig.here.path()).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn remotes_that_differ_are_made_the_same_from_either_side() {
+        let rig = Rig::new();
+        let tmp = tempdir().unwrap();
+        let file = tmp.path().join("config.toml");
+        let (origin, backup): (String, String) = (rig.origin.path().display().to_string(), rig.backup.path().display().to_string());
+        let elsewhere = "git@git.example.org:team/foo.git";
+        // the origin written as somewhere else, a remote the repository lacks, and none of its backup
+        let written: String =
+            format!("# mine\n[project.foo]\npath = \"{}\"\nurl = {{ origin = \"{elsewhere}\", work = \"{elsewhere}\" }}\n", rig.here.path().display());
+        fs::write(&file, &written).unwrap();
+        let config = Config::load(Some(&file)).unwrap();
+        let warned = |config: &Config| survey(config, &config.projects[0]).warnings.iter().any(|warning| warning.contains("are not the ones the configuration has"));
+        assert!(warned(&config));
+
+        // the repository given what the configuration has: one added, one pointed elsewhere, none removed
+        let change = Change::Remotes { project: "foo".to_string(), from: Side::Configuration };
+        let config = change.make(&config).unwrap();
+        let here = |name: &str| git::remotes(rig.here.path()).unwrap().into_iter().find(|remote| remote.name == name).map(|remote| remote.url);
+        assert_eq!((here("origin").as_deref(), here("work").as_deref(), here("backup")), (Some(elsewhere), Some(elsewhere), Some(backup.clone())));
+        assert_eq!(fs::read_to_string(&file).unwrap(), written, "the files are as they were");
+        assert!(warned(&config), "the backup is still only the repository's");
+
+        // the configuration given what the repository has, in the order it had them and the rest after
+        rig.here.git(&["remote", "set-url", "origin", &origin]);
+        let config = Change::Remotes { project: "foo".to_string(), from: Side::Repository }.make(&config).unwrap();
+        let urls: Vec<(&str, &str)> = config.projects[0].urls.iter().map(|(name, url)| (name.as_str(), url.as_str())).collect();
+        assert_eq!(urls, [("origin", origin.as_str()), ("work", elsewhere), ("backup", backup.as_str())]);
+        assert!(!warned(&config));
+        assert!(fs::read_to_string(&file).unwrap().starts_with("# mine\n[project.foo]\npath = "));
+
+        // a repository with no remote leaves the configuration what it has to clone by
+        for name in ["origin", "work", "backup"] {
+            rig.here.git(&["remote", "remove", name]);
+        }
+        let before: String = fs::read_to_string(&file).unwrap();
+        assert!(Change::Remotes { project: "foo".to_string(), from: Side::Repository }.make(&config).is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), before);
     }
 
     #[test]

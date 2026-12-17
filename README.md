@@ -123,6 +123,7 @@ read again every half a minute, and on `r`.
 | `c` | clone the project, when it is not on this machine |
 | `C` | clone every project listed that is not on this machine |
 | `T` | the project's tags, and which of them each remote has, asked of the remotes then: `p` pushes the ones a remote lacks, once that is agreed to |
+| `R` | where the remotes of the project's repository are not the ones the configuration has URLs for: `c` writes the repository's into the configuration, `r` gives the repository what the configuration has and it lacks (nothing is removed from it) |
 | `b` | the project's branches, its own and those only a remote has: Enter switches to one, `n` makes a new one from what is checked out |
 | `e` | change the project: its name, its group, whether it is hidden, its remotes (in its repository too, if it is on this machine) |
 | `A` | add a project: from a directory here that is in a repository, or from the URL of one to clone |
@@ -138,7 +139,8 @@ A word of the filter is looked for in the name, the group, the branch
 and the path, and every word must hold. A word may ask one thing instead:
 `is:dirty`, `is:stashed`, `is:busy`, `is:ahead`, `is:behind`,
 `is:diverged`, `is:absent`, `is:lagging` (a mirror behind the branch),
-`is:attention`, `is:clean`, `is:missing`, `is:hidden`, `is:held`;
+`is:attention`, `is:clean`, `is:missing`, `is:hidden`, `is:held`,
+`is:drift` (remotes that are not the ones the configuration has);
 `g:GROUP`, `h:HOST`, `b:BRANCH`.
 
 A standing is as of the last fetch of its remote, and faint when that is
