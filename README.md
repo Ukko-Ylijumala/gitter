@@ -100,7 +100,7 @@ read again every half a minute, and on `r`.
 | `↑` `↓` `j` `k`, `PgUp` `PgDn`, `Home` `End` | the project |
 | `←` `→` `h` `l` | the column; a host's column is the project's remote there |
 | `Ctrl-↑` `Ctrl-↓` | move the project a place up or down in the configuration, among those listed with it |
-| `Space` | mark the project, or take its mark away: `f` `y` `p` `c` `H` are then about the marked projects on the list |
+| `Space` | mark the project, or take its mark away: `f` `y` `u` `p` `c` `H` are then about the marked projects on the list |
 | `Backspace` | no project marked, and the cursor on no column |
 | `/` | filter: Enter keeps it, Esc drops it |
 | `s`, `S` | sort by the column (again turns it round); the order of the configuration |
@@ -116,6 +116,8 @@ read again every half a minute, and on `r`.
 | `F` | fetch every remote of every project listed |
 | `y` | sync the project: fetch, fast-forward, push; on a host's column with its remote there only |
 | `Y` | sync every project listed |
+| `u` | pull the project: fetch and fast-forward, and push nothing; on a host's column from its remote there only |
+| `U` | pull every project listed |
 | `p` | push the project everywhere, its mirrors too; on a host's column to its remote there |
 | `P` | push every project listed everywhere |
 | `c` | clone the project, when it is not on this machine |

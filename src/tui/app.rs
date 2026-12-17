@@ -758,6 +758,8 @@ impl<'a> App<'a> {
             KeyCode::Char('F') => return self.fetch_listed(),
             KeyCode::Char('y') => return self.sync_selected(Want { held: true, resolve: self.resolve(), ..Want::SYNC }),
             KeyCode::Char('Y') => return self.sync_listed(Want::SYNC),
+            KeyCode::Char('u') => return self.sync_selected(Want { resolve: self.resolve(), ..Want::ARRIVE }),
+            KeyCode::Char('U') => return self.sync_listed(Want::ARRIVE),
             KeyCode::Char('p') => return self.sync_selected(Want { held: true, ..Want::LEAVE }),
             KeyCode::Char('P') => return self.sync_listed(Want::LEAVE),
             KeyCode::Char('c') => return self.clone_selected(),
@@ -2471,6 +2473,25 @@ mod tests {
         type_in(&mut app, "2");
         let Action::Edit(Change::AddProject(new)) = press(&mut app, KeyCode::Enter) else { panic!("nothing added") };
         assert_eq!((new.from.as_str(), new.name.as_deref(), new.path), ("~/src/beta/", Some("beta2"), None));
+    }
+
+    #[test]
+    fn a_pull_brings_what_a_remote_has_here_and_pushes_nothing() {
+        let config = fake::config();
+        let state = State::default();
+        let mut app = App::new(&config, fake::survey(&config), &state);
+        // gamma is behind its remote on the second host: from there only
+        (0..5).for_each(|_| _ = press(&mut app, KeyCode::Right));
+        let Action::Fetch(jobs) = press(&mut app, KeyCode::Char('u')) else { panic!("no fetch before the pull") };
+        assert_eq!(jobs.iter().map(|job| (job.project.name.as_str(), job.remote.as_str())).collect::<Vec<_>>(), [("gamma", "origin")]);
+        let errand = app.pending.take().unwrap();
+        assert_eq!(errand.want, Want { remote: Some("origin".to_string()), resolve: errand.want.resolve, ..Want::ARRIVE });
+        assert!(errand.want.pull && !errand.want.push);
+
+        // every project listed, from every remote it is synced with
+        _ = press(&mut app, KeyCode::Backspace);
+        let Action::Fetch(_) = press(&mut app, KeyCode::Char('U')) else { panic!("no fetch before the pull") };
+        assert_eq!(app.pending.as_ref().unwrap().want, Want::ARRIVE);
     }
 
     #[test]

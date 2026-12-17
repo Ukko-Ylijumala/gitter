@@ -95,6 +95,7 @@ static HINTS: &[(&str, &str)] = &[
     ("/", "filter"),
     ("y", "sync"),
     ("Y", "sync all"),
+    ("u", "pull"),
     ("f", "fetch"),
     ("F", "fetch all"),
     ("p", "push"),
@@ -115,7 +116,7 @@ static HELP: &str = "\
  Home End        the first, the last
  Ctrl-↑ Ctrl-↓   move the project a place up or down among those listed with it: in the configuration file,
                    whose order it is. Not while sorted by a column, and not out of its group
- Space           mark the project, or take its mark away: f y p c H are then about the marked ones on the list
+ Space           mark the project, or take its mark away: f y u p c H are then about the marked ones on the list
  Backspace       no project marked, and the cursor on no column
 
  /               filter; Enter keeps it, Esc drops it. A word: in the name, group, branch or path
@@ -137,6 +138,9 @@ static HELP: &str = "\
  y               sync the project: fetch, fast-forward what is behind, push what is ahead; on a host's column
                    with its remote there only
  Y               sync every project listed; mirrors are not pushed to, nor projects that are held
+ u               pull: fetch, and fast-forward what is behind; nothing is pushed. On a host's column from its
+                   remote there only
+ U               pull every project listed: what the other machine pushed, brought here
  p               push the project everywhere, its mirrors too; on a host's column to its remote there
  P               push every project listed everywhere: before leaving this machine
  c               clone the project, when it is not on this machine: from the url the configuration has for it
