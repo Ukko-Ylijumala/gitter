@@ -34,14 +34,18 @@ use strum::{Display, IntoStaticStr};
 use toml_edit::{DocumentMut, InlineTable, Item, Table, Value};
 
 use crate::{
-    config::{Config, NewProject, Urls, gap_after, render_project},
+    config::{Config, NewProject, Project, Urls, gap_after, render_project},
     git::{self, git},
+    giturl::{RemoteUrl, Transport},
+    paths::{abbreviate_home, expand_home},
+    scan::sources,
 };
 
 /// The key of a project's table that names its group.
 const GROUP_KEY: &str = "group";
 /// The keys of a project's table that hold its remotes' URLs, and their roles by their names.
 const URL_KEY: &str = "url";
+const HIDDEN_KEY: &str = "hidden";
 const ROLES_KEY: &str = "remote";
 /// The key every project has, in the file that says where it is on this machine.
 const PATH_KEY: &str = "path";
@@ -76,6 +80,8 @@ pub enum Change {
     MoveGroup { name: String, other: String, before: bool, order: Vec<String> },
     /// A project's name, its group, its remotes: the remotes in its repository too, if it is on this machine.
     Project(ProjectEdit),
+    /// One more project: a repository that is on this machine, or one to be cloned to it.
+    AddProject(Addition),
     /// A project to stand before another or after it.
     MoveProject { name: String, other: String, before: bool },
 }
@@ -105,7 +111,21 @@ pub struct ProjectEdit {
     pub rename: Option<String>,
     /// The group it goes to, or out of every group.
     pub group: Option<Option<String>>,
+    pub hidden: Option<bool>,
     pub remotes: Option<RemoteEdits>,
+}
+
+/// A project to add, as it was asked for.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Addition {
+    /// A directory on this machine that is in a repository, or the URL of a repository to clone.
+    pub from: String,
+    /// What to call it; none for the name of the directory, or of the repository the URL names.
+    pub name: Option<String>,
+    pub group: Option<String>,
+    /// Where a repository that is to be cloned goes, as the file shall have it; one that is here is where it is.
+    pub path: Option<String>,
+    pub hidden: bool,
 }
 
 /// One thing done to a remote, in the repository and in what the files say of it.
@@ -169,6 +189,10 @@ impl Change {
                 files.shift(Kind::Group, name, place)?;
             }
             Self::Project(edit) => edit.make(config, &mut files)?,
+            Self::AddProject(new) => {
+                let (name, project) = new.resolve(config)?;
+                files.add_project(&name, &project)?;
+            }
             Self::MoveProject { name, other, before } => {
                 let place: Place = if *before { Place::Before(other) } else { Place::After(other) };
                 files.shift(Kind::Project, name, place)?;
@@ -185,6 +209,8 @@ impl Change {
             Self::RemoveGroup(name) => format!("group {name} removed"),
             Self::MoveGroup { name, other, before: true, .. } => format!("group {name} moved before {other}"),
             Self::MoveGroup { name, other, before: false, .. } => format!("group {name} moved after {other}"),
+            Self::AddProject(new) if new.is_url() => format!("{} added: c clones it", new.name.as_deref().unwrap_or(&new.from)),
+            Self::AddProject(new) => format!("{} added", new.name.as_deref().unwrap_or(&new.from)),
             Self::MoveProject { name, other, before: true } => format!("{name} moved before {other}"),
             Self::MoveProject { name, other, before: false } => format!("{name} moved after {other}"),
             Self::Project(edit) => match &edit.rename {
@@ -193,6 +219,60 @@ impl Change {
             },
         }
     }
+}
+
+impl Addition {
+    /// Whether it is from a URL, to be cloned: what is no URL is a directory here.
+    pub fn is_url(&self) -> bool {
+        RemoteUrl::parse(&self.from).transport != Transport::Local
+    }
+
+    /// The project it adds to `config`, and what it is called.
+    pub fn resolve(&self, config: &Config) -> Result<(String, NewProject)> {
+        let named: Option<String> = self.name.clone().filter(|name| !name.is_empty());
+        if !self.is_url() {
+            let dir: PathBuf = expand_home(self.from.trim())?;
+            return project_at(config, &dir, named, self.group.clone(), self.hidden);
+        }
+        let url: &str = self.from.trim();
+        let name: String = named.unwrap_or_else(|| RemoteUrl::parse(url).name().to_string());
+        if name.is_empty() {
+            bail!("{url}: no name to call the project by, give it one");
+        }
+        if config.project(&name).is_some() {
+            bail!("there is a project {name:?} already: give this one another name");
+        }
+        let Some(path) = self.path.clone().filter(|path| !path.is_empty()) else {
+            bail!("{name}: a repository that is cloned needs a path to be cloned into");
+        };
+        Ok((name, NewProject { path, group: self.group.clone(), hidden: self.hidden, url: Some(Urls::One(url.to_string())) }))
+    }
+}
+
+/**
+The project the repository `dir` is in would be in `config`: called
+`name`, or as its top directory is, with the URLs of its remotes for
+another machine to clone it from. An error if the configuration has it
+already, by its name or by where it is.
+*/
+pub fn project_at(config: &Config, dir: &Path, name: Option<String>, group: Option<String>, hidden: bool) -> Result<(String, NewProject)> {
+    let top: PathBuf = git::toplevel(dir).with_context(|| format!("{}: not in a git repository", dir.display()))?;
+    let name: String = match name {
+        Some(name) => name,
+        None => top
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .ok_or_else(|| anyhow!("{}: no directory name to call the project by, give it a name", top.display()))?,
+    };
+    if config.project(&name).is_some() {
+        bail!("there is a project {name:?} already: give this one another name");
+    }
+    let same = |project: &&Project| project.path.canonicalize().is_ok_and(|path| top.canonicalize().is_ok_and(|top| path == top));
+    if let Some(project) = config.projects.iter().find(same) {
+        bail!("{} is already the project {:?}", top.display(), project.name);
+    }
+    let url: Option<Urls> = sources(&top, &git::remotes(&top)?);
+    Ok((name, NewProject { path: abbreviate_home(&top), group, hidden, url }))
 }
 
 impl RemoteEdit {
@@ -255,7 +335,7 @@ impl RemoteEdits {
 impl ProjectEdit {
     /// Whether nothing is changed.
     pub fn is_empty(&self) -> bool {
-        self.rename.is_none() && self.group.is_none() && self.remotes.is_none()
+        self.rename.is_none() && self.group.is_none() && self.hidden.is_none() && self.remotes.is_none()
     }
 
     /**
@@ -270,6 +350,11 @@ impl ProjectEdit {
         match &self.group {
             Some(Some(group)) => files.set(Kind::Project, name, GROUP_KEY, group.as_str())?,
             Some(None) => files.unset(Kind::Project, name, GROUP_KEY)?,
+            None => {}
+        }
+        match self.hidden {
+            Some(true) => files.set(Kind::Project, name, HIDDEN_KEY, true)?,
+            Some(false) => files.unset(Kind::Project, name, HIDDEN_KEY)?,
             None => {}
         }
         let steps: Vec<RemoteStep> = match &self.remotes {
@@ -896,13 +981,13 @@ url = \"git@example.com:alice/foo.git\"
             before: vec!["origin".to_string(), "backup".to_string()],
             now: vec![kept("origin", &origin, "origin"), kept("backup", &backup, "mirror"), RemoteEdit { was: None, name: "work".to_string(), url: "git@git.example.org:team/foo.git".to_string() }],
         };
-        let edit = ProjectEdit { project: "foo".to_string(), rename: Some("foo2".to_string()), group: Some(None), remotes: Some(remotes) };
+        let edit = ProjectEdit { project: "foo".to_string(), rename: Some("foo2".to_string()), group: Some(None), hidden: Some(true), remotes: Some(remotes) };
         let config = Change::Project(edit).make(&config).unwrap();
 
         let listed: Vec<String> = git::remotes(rig.here.path()).unwrap().into_iter().map(|remote| remote.name).collect();
         assert_eq!(listed, ["mirror", "origin", "work"]);
         let foo = config.project("foo2").unwrap();
-        assert_eq!(foo.group, None);
+        assert_eq!((&foo.group, foo.hidden), (&None, true));
         assert_eq!(foo.urls.keys().collect::<Vec<_>>(), ["origin", "mirror", "work"], "in the order they were written, the new one last");
         assert_eq!(foo.remote.get("mirror"), Some(&Role::Ignore), "the role went with the name");
         assert!(fs::read_to_string(&file).unwrap().starts_with("[project.foo2]\npath = "));
@@ -929,6 +1014,32 @@ url = \"git@example.com:alice/foo.git\"
         assert!(Change::Project(ProjectEdit { project: "foo2".to_string(), remotes: Some(bad), ..ProjectEdit::default() }).make(&config).is_err());
         assert_eq!(fs::read_to_string(&file).unwrap(), before);
         assert_eq!(git::remotes(rig.here.path()).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_project_is_added_from_a_directory_here_or_from_a_url_to_clone() {
+        let rig = Rig::new();
+        let tmp = tempdir().unwrap();
+        let file = tmp.path().join("config.toml");
+        let config = Config::from_layers(&[], file.clone()).unwrap();
+
+        let here = Addition { from: rig.here.path().display().to_string(), group: Some("tools".to_string()), ..Addition::default() };
+        assert!(!here.is_url());
+        let config = Change::AddProject(here.clone()).make(&config).unwrap();
+        let foo = config.project("foo").unwrap();
+        assert_eq!((foo.path.as_path(), foo.group.as_deref()), (rig.here.path(), Some("tools")));
+        assert_eq!(foo.urls.keys().collect::<Vec<_>>(), ["origin", "backup"], "what its remotes are, for the next machine");
+        let again = Change::AddProject(Addition { name: Some("other".to_string()), ..here }).make(&config).unwrap_err();
+        assert!(format!("{again:#}").contains("is already the project"), "{again:#}");
+
+        let url = Addition { from: "git@example.com:alice/bar.git".to_string(), path: Some("/srv/src/bar".to_string()), hidden: true, ..Addition::default() };
+        assert!(url.is_url());
+        let nowhere = Change::AddProject(Addition { path: None, ..url.clone() }).make(&config).unwrap_err();
+        assert!(format!("{nowhere:#}").contains("needs a path"), "{nowhere:#}");
+        let config = Change::AddProject(url).make(&config).unwrap();
+        let bar = config.project("bar").unwrap();
+        assert_eq!((bar.path.as_path(), bar.hidden, bar.urls.get("origin").map(String::as_str)), (Path::new("/srv/src/bar"), true, Some("git@example.com:alice/bar.git")));
+        assert!(Change::AddProject(Addition { from: tmp.path().display().to_string(), ..Addition::default() }).make(&config).is_err(), "no repository there");
     }
 
     #[test]

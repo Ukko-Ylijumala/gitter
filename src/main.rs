@@ -1,13 +1,13 @@
 // Copyright (c) 2026 Mikko Tanner. All rights reserved.
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Result, bail};
 use clap::Parser;
 use gitter::{
     args::{Cli, Cmd, Which},
     askpass::{ASKPASS_ENV, carry},
-    config::{Config, NewProject, OnDiverged, Project, Role, Urls, render_project, render_urls},
-    edit::Files,
+    config::{Config, OnDiverged, Project, Role, render_project, render_urls},
+    edit::{Files, project_at},
     git,
     inventory::{Checkout, Place},
     paths::{RunDir, abbreviate_home, state_file},
@@ -567,25 +567,7 @@ fn print_scan(config: &Config, roots: &[PathBuf], opts: &ScanOpts) -> Result<()>
 
 /// `gitter add`: one more project at the end of the configuration file.
 fn add(config: &Config, dir: Option<&Path>, name: Option<String>, group: Option<String>, hidden: bool) -> Result<()> {
-    let dir: &Path = dir.unwrap_or(Path::new("."));
-    let top: PathBuf = git::toplevel(dir).with_context(|| format!("{}: not in a git repository", dir.display()))?;
-    let name: String = match name {
-        Some(name) => name,
-        None => top
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .ok_or_else(|| anyhow!("{}: no directory name to call the project by, give a --name", top.display()))?,
-    };
-    if config.project(&name).is_some() {
-        bail!("there is a project {name:?} already: give this one another --name");
-    }
-    let same = |project: &&Project| project.path.canonicalize().is_ok_and(|path| top.canonicalize().is_ok_and(|top| path == top));
-    if let Some(project) = config.projects.iter().find(same) {
-        bail!("{} is already the project {:?}", top.display(), project.name);
-    }
-
-    let url: Option<Urls> = sources(&top, &git::remotes(&top)?);
-    let project = NewProject { path: abbreviate_home(&top), group, hidden, url };
+    let (name, project) = project_at(config, dir.unwrap_or(Path::new(".")), name, group, hidden)?;
     let mut files = Files::open(config)?;
     files.add_project(&name, &project)?;
     files.save()?;

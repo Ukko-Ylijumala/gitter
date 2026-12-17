@@ -141,8 +141,9 @@ static HELP: &str = "\
  P               push every project listed everywhere: before leaving this machine
  c               clone the project, when it is not on this machine: from the url the configuration has for it
  C               clone every project listed that is not here
- e               the project's name, its group and its remotes, to be changed: in the configuration file, and
-                   the remotes in its repository too
+ e               the project's name, its group, whether it is hidden, and its remotes, to be changed: in the
+                   configuration file, and the remotes in its repository too
+ A               add a project: a directory here that is in a repository, or the URL of one to clone
  G               the groups: a new one, another name or place for one, an empty one removed. Written to the
                    configuration file, in whichever of its files each thing is
  H               hold the project, or let it go
@@ -220,6 +221,9 @@ pub fn draw(frame: &mut Frame, app: &mut App, now: SystemTime) {
     }
     if let Some(editing) = &app.editing {
         frame.render_widget(&editing.form, frame.area());
+    }
+    if let Some(adding) = &app.adding {
+        frame.render_widget(&adding.form, frame.area());
     }
     if let Some(list) = &app.groups {
         let popup = HelpPopup::new(groups_text(&app.group_names(), list.on.as_deref())).title("groups").style(Color::Yellow).footer(GROUPS_KEYS);
@@ -977,7 +981,7 @@ mod tests {
         press(&mut app, KeyCode::Char('e'));
         let screen = render(&mut app, 130, 30);
         assert!(line_with(&screen, "┌ change alpha").contains("┌ change alpha ─"), "{screen:#?}");
-        for (label, value) in [("name", "alpha"), ("group", "tools"), ("remote", "origin"), ("remote", "backup"), ("new remote", "")] {
+        for (label, value) in [("name", "alpha"), ("group", "tools"), ("hidden", "off the list"), ("remote", "origin"), ("remote", "backup"), ("new remote", "")] {
             assert!(screen.iter().any(|line| line.contains(label) && line.contains(value)), "{label} {value}: {screen:#?}");
         }
         assert!(line_with(&screen, "taken away").contains("A remote whose name is taken away is removed."));

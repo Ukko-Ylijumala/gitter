@@ -27,8 +27,10 @@ use strum::{Display, EnumIter, IntoEnumIterator};
 use super::query;
 use crate::{
     askpass::Question,
+    giturl::RemoteUrl,
     config::{Config, OnDiverged, Project, Role},
-    edit::{Change, ProjectEdit, RemoteEdit, RemoteEdits},
+    edit::{Addition, Change, ProjectEdit, RemoteEdit, RemoteEdits},
+    paths::abbreviate_home,
     inventory::{self, Checkout, Place, RemoteInfo, role_of},
     look::{Look, Page, What},
     report::{Report, Survey, against},
@@ -46,10 +48,21 @@ const FORM_MIN_W: u16 = 76;
 static FORM_NOTE: &str = "A remote whose name is taken away is removed. In the repository too, if it is on this machine.";
 /// How long a word about the last key stays in the status line.
 const TOAST_TTL: Duration = Duration::from_secs(4);
-/// The fields of a project's form: its name, its group, then a name and a URL for each remote.
+/// The fields of a project's form: its name, its group, whether it is hidden, then a name and a URL for each remote.
 const NAME_FIELD: usize = 0;
 const GROUP_FIELD: usize = 1;
-const REMOTE_FIELDS: usize = 2;
+const HIDDEN_FIELD: usize = 2;
+const REMOTE_FIELDS: usize = 3;
+/// The fields of the form a project is added with.
+const FROM_FIELD: usize = 0;
+const NEW_NAME_FIELD: usize = 1;
+const NEW_GROUP_FIELD: usize = 2;
+const INTO_FIELD: usize = 3;
+const NEW_HIDDEN_FIELD: usize = 4;
+static HIDDEN_LABEL: &str = "hidden: off the list until asked for";
+static ADD_NOTE: &str = "From a directory here that is in a repository, or from the URL of one to clone: that one into the path given.";
+/// Said when Enter filled in what was left empty, for it to be looked at before it is taken.
+static FILLED_IN: &str = "filled in what was left empty: Enter again if that is right";
 /// How many lines of what happened are kept.
 const LOG_LINES: usize = 1000;
 
@@ -141,9 +154,18 @@ pub struct ProjectForm {
     /// The project, by the name it has.
     pub project: String,
     pub form: Form,
-    /// Its group and its remotes, each a name and a URL, as they are.
+    /// Its group, whether it is hidden, and its remotes, each a name and a URL, as they are.
     group: Option<String>,
+    hidden: bool,
     remotes: Vec<(String, String)>,
+}
+
+/// A project to be added, as far as it is typed.
+#[derive(Debug)]
+pub struct AddForm {
+    pub form: Form,
+    /// The directory a clone goes under when no path is given: where the cursor's project is.
+    under: Option<String>,
 }
 
 /// Something ssh asks, and where the answer goes; none declines.
@@ -197,6 +219,8 @@ pub struct App<'a> {
     pub changes: Option<Scroll>,
     /// The cursor's project, when it is up to be changed.
     pub editing: Option<ProjectForm>,
+    /// A project that is being added, when its form is up.
+    pub adding: Option<AddForm>,
     /// The project the cursor goes to when the repositories are next read: one that was given another name.
     follow: Option<String>,
     /// The groups, when they are up to be changed.
@@ -330,6 +354,7 @@ impl<'a> App<'a> {
             marked: HashSet::new(),
             changes: None,
             editing: None,
+            adding: None,
             follow: None,
             groups: None,
             page: None,
@@ -696,6 +721,9 @@ impl<'a> App<'a> {
         if self.editing.is_some() {
             return self.editing_key(key);
         }
+        if self.adding.is_some() {
+            return self.adding_key(key);
+        }
         if self.groups.is_some() {
             return self.groups_key(key);
         }
@@ -746,6 +774,7 @@ impl<'a> App<'a> {
             }
             KeyCode::Char('?') | KeyCode::F(1) => self.help = Some(Scroll::new()),
             KeyCode::Char('e') => self.edit_selected(),
+            KeyCode::Char('A') => self.add_project(),
             KeyCode::Char('G') => {
                 let on: Option<String> = self.selected().and_then(|report| report.project().group.clone());
                 self.groups = Some(GroupList { on, naming: None });
@@ -1299,14 +1328,54 @@ impl<'a> App<'a> {
             Checkout::Ready { remotes, .. } => remotes.iter().map(|remote| (remote.name.clone(), remote.url.clone())).collect(),
             _ => project.urls.iter().map(|(name, url)| (name.clone(), url.clone())).collect(),
         };
-        let mut fields: Vec<Field> = vec![Field::text("name", project.name.as_str()), Field::text("group", project.group.as_deref().unwrap_or_default())];
+        // as the file has it: what H and m toggle is not the form's to write
+        let mut fields: Vec<Field> = vec![
+            Field::text("name", project.name.as_str()),
+            Field::text("group", project.group.as_deref().unwrap_or_default()),
+            Field::checkbox(HIDDEN_LABEL, project.hidden),
+        ];
         for (name, url) in &remotes {
             fields.extend([Field::text("remote", name.as_str()), Field::text("  its url", url.as_str())]);
         }
         fields.extend([Field::text("new remote", ""), Field::text("  its url", "")]);
         let mut form = Form::new(format!("change {}", project.name), fields).min_width(FORM_MIN_W);
         form.set_note(Some(FORM_NOTE.into()));
-        self.editing = Some(ProjectForm { project: project.name.clone(), form, group: project.group.clone(), remotes });
+        self.editing = Some(ProjectForm { project: project.name.clone(), form, group: project.group.clone(), hidden: project.hidden, remotes });
+    }
+
+    /// Put the form up that a project is added with: in the group of the cursor's, beside where that is.
+    fn add_project(&mut self) {
+        let beside: Option<&Project> = self.selected().map(Report::project);
+        let group: &str = beside.and_then(|project| project.group.as_deref()).unwrap_or_default();
+        let under: Option<String> = beside.and_then(|project| project.path.parent()).map(abbreviate_home);
+        let fields: Vec<Field> = vec![
+            Field::text("from", ""),
+            Field::text("name", ""),
+            Field::text("group", group),
+            Field::text("clone into", ""),
+            Field::checkbox(HIDDEN_LABEL, false),
+        ];
+        let mut form = Form::new("add a project", fields).min_width(FORM_MIN_W);
+        form.set_note(Some(ADD_NOTE.into()));
+        self.adding = Some(AddForm { form, under });
+    }
+
+    /// A key while a project is being added.
+    fn adding_key(&mut self, key: KeyEvent) -> Action<'a> {
+        let Some(mut adding) = self.adding.take() else { return Action::None };
+        match adding.form.handle_key(key) {
+            FormAction::Cancel => self.toast.info("nothing added"),
+            FormAction::Submit => match adding.read(self.config) {
+                Ok(_) if self.busy() => self.adding = Some(adding),
+                Ok(new) => return Action::Edit(Change::AddProject(new)),
+                Err((field, why)) => {
+                    adding.form.fail(field, why);
+                    self.adding = Some(adding);
+                }
+            },
+            _ => self.adding = Some(adding),
+        }
+        Action::None
     }
 
     /// A key while a project is up to be changed.
@@ -1366,6 +1435,9 @@ impl<'a> App<'a> {
                     if self.marked.remove(project) {
                         self.marked.insert(new.clone());
                     }
+                }
+                if let Change::AddProject(Addition { name: Some(name), .. }) = change {
+                    self.follow = Some(name.clone());
                 }
                 self.toast.info(change.done());
                 self.log.info(format!("configuration: {}", change.done()));
@@ -1546,12 +1618,60 @@ impl ProjectForm {
         if let Some(Err(e)) = remotes.as_ref().map(RemoteEdits::steps) {
             return Err((REMOTE_FIELDS, e.to_string()));
         }
+        let hidden: bool = self.form.checked(HIDDEN_FIELD);
         Ok(ProjectEdit {
             rename: (name != self.project).then_some(name),
             group: (group != self.group).then_some(group),
+            hidden: (hidden != self.hidden).then_some(hidden),
             remotes,
             project: self.project.clone(),
         })
+    }
+}
+
+impl AddForm {
+    /**
+    What the form adds, or the field that cannot be as it is and why. A
+    name or a path left empty is filled in from where the project is
+    from, and shown before it is taken: Enter once more takes it.
+    */
+    fn read(&mut self, config: &Config) -> Result<Addition, (usize, String)> {
+        let text = |form: &Form, field: usize| form.text(field).trim().to_string();
+        let from: String = text(&self.form, FROM_FIELD);
+        if from.is_empty() {
+            return Err((FROM_FIELD, "a directory, or the URL of a repository".to_string()));
+        }
+        let mut new = Addition { from, hidden: self.form.checked(NEW_HIDDEN_FIELD), ..Addition::default() };
+        let cloned: bool = new.is_url();
+        let mut filled: Option<usize> = None;
+
+        let mut name: String = text(&self.form, NEW_NAME_FIELD);
+        if name.is_empty() {
+            // the last of the path, of a directory as of a URL
+            name = RemoteUrl::parse(&new.from).name().to_string();
+            if name.is_empty() || name == "." || name == ".." {
+                return Err((NEW_NAME_FIELD, "what is it to be called?".to_string()));
+            }
+            self.form.editor_mut(NEW_NAME_FIELD).set_text(name.as_str());
+            filled = Some(NEW_NAME_FIELD);
+        }
+        if config.project(&name).is_some() {
+            return Err((NEW_NAME_FIELD, format!("there is a project {name} already")));
+        }
+        let mut into: String = text(&self.form, INTO_FIELD);
+        if cloned && into.is_empty() {
+            let Some(under) = &self.under else { return Err((INTO_FIELD, "where is it to be cloned into?".to_string())) };
+            into = format!("{}/{name}", under.trim_end_matches('/'));
+            self.form.editor_mut(INTO_FIELD).set_text(into.as_str());
+            filled = Some(INTO_FIELD);
+        }
+        if let Some(field) = filled {
+            return Err((field, FILLED_IN.to_string()));
+        }
+        new.name = Some(name);
+        new.group = Some(text(&self.form, NEW_GROUP_FIELD)).filter(|group| !group.is_empty());
+        new.path = cloned.then_some(into);
+        Ok(new)
     }
 }
 
@@ -2267,6 +2387,8 @@ mod tests {
         type_in(&mut app, "2");
         _ = press(&mut app, KeyCode::Tab);
         (0..5).for_each(|_| _ = press(&mut app, KeyCode::Backspace));
+        _ = press(&mut app, KeyCode::Tab);
+        _ = press(&mut app, KeyCode::Char(' '));
         (0..3).for_each(|_| _ = press(&mut app, KeyCode::Tab));
         (0..6).for_each(|_| _ = press(&mut app, KeyCode::Backspace));
         (0..2).for_each(|_| _ = press(&mut app, KeyCode::Tab));
@@ -2277,6 +2399,7 @@ mod tests {
         type_in(&mut app, "git@git.example.org:team/alpha.git");
         let Action::Edit(Change::Project(edit)) = press(&mut app, KeyCode::Enter) else { panic!("no change") };
         assert_eq!((edit.project.as_str(), edit.rename.as_deref(), &edit.group), ("alpha", Some("alpha2"), &Some(None)));
+        assert_eq!(edit.hidden, Some(true), "the box was ticked");
         let remotes = edit.remotes.unwrap();
         assert_eq!(remotes.before, ["origin", "backup"]);
         let now: Vec<(&str, bool)> = remotes.now.iter().map(|edit| (edit.name.as_str(), edit.was.is_some())).collect();
@@ -2312,6 +2435,42 @@ mod tests {
         _ = press(&mut app, KeyCode::Char('s'));
         assert_eq!(carry(&mut app, KeyCode::Up), Action::None);
         assert!(app.toast.get().unwrap().1.contains("sorted by a column"));
+    }
+
+    #[test]
+    fn a_project_is_added_from_a_form_that_fills_in_what_is_left_empty() {
+        let config = fake::config();
+        let state = State::default();
+        let mut app = App::new(&config, fake::survey(&config), &state);
+        _ = press(&mut app, KeyCode::Down);
+        _ = press(&mut app, KeyCode::Char('A'));
+        assert_eq!(press(&mut app, KeyCode::Enter), Action::None);
+        assert_eq!(app.adding.as_ref().unwrap().form.error(), Some("a directory, or the URL of a repository"));
+
+        // a URL: its name and where it goes are filled in, beside the cursor's project and in its group
+        type_in(&mut app, "git@example.com:alice/new.git");
+        assert_eq!(press(&mut app, KeyCode::Enter), Action::None);
+        let form = &app.adding.as_ref().unwrap().form;
+        assert_eq!((form.text(NEW_NAME_FIELD), form.text(INTO_FIELD), form.error()), ("new", "/nowhere/new", Some(FILLED_IN)));
+        let Action::Edit(Change::AddProject(new)) = press(&mut app, KeyCode::Enter) else { panic!("nothing added") };
+        let expected = Addition {
+            from: "git@example.com:alice/new.git".to_string(),
+            name: Some("new".to_string()),
+            group: Some("tools".to_string()),
+            path: Some("/nowhere/new".to_string()),
+            hidden: false,
+        };
+        assert_eq!(new, expected);
+        assert!(app.adding.is_none());
+
+        // a directory has no path to be cloned into, and a name that is taken is not taken again
+        _ = press(&mut app, KeyCode::Char('A'));
+        type_in(&mut app, "~/src/beta/");
+        assert_eq!(press(&mut app, KeyCode::Enter), Action::None);
+        assert_eq!(app.adding.as_ref().unwrap().form.error(), Some("there is a project beta already"));
+        type_in(&mut app, "2");
+        let Action::Edit(Change::AddProject(new)) = press(&mut app, KeyCode::Enter) else { panic!("nothing added") };
+        assert_eq!((new.from.as_str(), new.name.as_deref(), new.path), ("~/src/beta/", Some("beta2"), None));
     }
 
     #[test]
