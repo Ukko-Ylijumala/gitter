@@ -74,6 +74,8 @@ const ABSENT: Style = Style::new().fg(Color::Magenta);
 const GROUP: Style = Style::new().fg(Color::Blue).add_modifier(Modifier::BOLD);
 const BADGE: Style = Style::new().fg(Color::Black).bg(Color::Cyan);
 const BUSY: Style = Style::new().fg(Color::Black).bg(Color::Yellow);
+/// The name of a project that is marked.
+const MARKED: Style = Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD);
 const LABEL: Style = Style::new().fg(Color::DarkGray);
 
 /// What the lines above the hunks of a file's diff begin with.
@@ -108,6 +110,8 @@ static HELP: &str = "\
  ← →  h l        the column: a host's is its remote
  PgUp PgDn       a page
  Home End        the first, the last
+ Space           mark the project, or take its mark away: f y p c H are then about the marked ones on the list
+ Backspace       no project marked, and the cursor on no column
 
  /               filter; Enter keeps it, Esc drops it. A word: in the name, group, branch or path
                    is:dirty  is:attention  is:ahead  is:behind  is:diverged  is:lagging  is:missing  is:clean
@@ -123,7 +127,7 @@ static HELP: &str = "\
                    the remote there lack of each other's, and what differs between the two
  z               what is stashed in the project, and the paths of each stash
  r               look at the repositories again
- f               fetch the project's remotes; on a host's column only its remote there
+ f               fetch the project's remotes (or the marked projects'); on a host's column only its remote there
  F               fetch every remote of every project listed
  y               sync the project: fetch, fast-forward what is behind, push what is ahead; on a host's column
                    with its remote there only
@@ -325,6 +329,9 @@ fn header(app: &App) -> Line<'static> {
     if !app.hidden && app.unlisted() > 0 {
         parts.push(format!("{} hidden", app.unlisted()));
     }
+    if app.marks() > 0 {
+        parts.push(format!("{} marked", app.marks()));
+    }
     Line::from(vec![pill(APP, BADGE), Span::raw(" "), Span::styled(VERSION, DIM), Span::raw("  "), Span::raw(parts.join(" · "))])
 }
 
@@ -420,7 +427,11 @@ fn table_row(app: &App, row: &Row, now: SystemTime) -> TableRow<'static> {
         Some(JobState::Running) => Line::from(vec![Span::styled(RUNNING_MARK, AHEAD), Span::styled("being cloned", AHEAD)]),
         job => Line::from(job_span(job).into_iter().chain([local]).collect::<Vec<Span>>()),
     };
-    let mut cells: Vec<Line> = vec![Line::from(project.name.clone()), Line::from(report.branch_label()), local];
+    let name: Line = match app.is_marked(report) {
+        true => Line::styled(project.name.clone(), MARKED),
+        false => Line::from(project.name.clone()),
+    };
+    let mut cells: Vec<Line> = vec![name, Line::from(report.branch_label()), local];
     cells.extend(app.survey.places.iter().map(|place| place_cell(app, report, head, place, now)));
     cells.push(match app.oldest_fetch(report).filter(|_| status.is_some()) {
         Some(when) => fetched_span(when, app.config.settings.stale_after, now).into(),
@@ -728,6 +739,13 @@ mod tests {
                 "│epsilon    -         not cloned here  -        -       -          -",
             ]
         );
+
+        // a marked project is counted at the top
+        press(&mut app, KeyCode::Char(' '));
+        assert!(render(&mut app, 130, 20)[0].trim_end().ends_with("1 hidden · 1 marked"));
+        press(&mut app, KeyCode::Backspace);
+        press(&mut app, KeyCode::Home);
+        let screen = render(&mut app, 130, 20);
 
         // the pane is the cursor's project, all its branches against all its remotes
         assert!(screen[1].contains("┌ gamma ─"), "{}", screen[1]);

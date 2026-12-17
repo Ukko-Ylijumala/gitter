@@ -95,6 +95,8 @@ read again every half a minute, and on `r`.
 | --- | --- |
 | `↑` `↓` `j` `k`, `PgUp` `PgDn`, `Home` `End` | the project |
 | `←` `→` `h` `l` | the column; a host's column is the project's remote there |
+| `Space` | mark the project, or take its mark away: `f` `y` `p` `c` `H` are then about the marked projects on the list |
+| `Backspace` | no project marked, and the cursor on no column |
 | `/` | filter: Enter keeps it, Esc drops it |
 | `s`, `S` | sort by the column (again turns it round); the order of the configuration |
 | `!` | only what needs attention |

@@ -16,7 +16,7 @@ use minitui::{
 };
 use std::{
     cmp::{Ordering, Reverse},
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     mem,
     sync::mpsc::Sender,
     time::{Duration, SystemTime},
@@ -158,6 +158,8 @@ pub struct App<'a> {
     pub attention: bool,
     /// Whether the pane of the selected project is open.
     pub detail: bool,
+    /// The projects marked, by name: what a key for one project is about while any of them is listed.
+    pub marked: HashSet<String>,
     /// The help, when it is up.
     pub help: Option<Scroll>,
     /// The list of what has changed in the selected project's work tree, when it is up.
@@ -288,6 +290,7 @@ impl<'a> App<'a> {
             attention: false,
             detail: true,
             help: None,
+            marked: HashSet::new(),
             changes: None,
             page: None,
             toast: Toast::new().ttl(TOAST_TTL),
@@ -324,6 +327,40 @@ impl<'a> App<'a> {
             Row::Project(i) => self.survey.reports.get(*i),
             Row::Group(_) => None,
         }
+    }
+
+    /// Whether the project of `report` is marked.
+    pub fn is_marked(&self, report: &Report) -> bool {
+        self.marked.contains(&report.project().name)
+    }
+
+    /// How many of the projects listed are marked.
+    pub fn marks(&self) -> usize {
+        self.rows.iter().filter_map(|row| self.report(row)).filter(|report| self.is_marked(report)).count()
+    }
+
+    /// What a key for one project is about: the marked projects on the list, or with none of them the cursor's.
+    fn aimed(&self) -> Vec<&Report<'a>> {
+        let marked: Vec<&Report<'a>> = self.rows.iter().filter_map(|row| self.report(row)).filter(|report| self.is_marked(report)).collect();
+        match marked.is_empty() {
+            true => self.selected().into_iter().collect(),
+            false => marked,
+        }
+    }
+
+    /// Mark the cursor's project, or take its mark away, and go on to the next.
+    fn toggle_mark(&mut self) {
+        let Some(name) = self.selected().map(|report| report.project().name.clone()) else { return };
+        if !self.marked.remove(&name) {
+            self.marked.insert(name);
+        }
+        self.navigate(KeyEvent::from(KeyCode::Down));
+    }
+
+    /// No project marked and the cursor on no column: a key is about the whole of the cursor's project again.
+    fn clear_marks(&mut self) {
+        self.marked.clear();
+        self.grid.select_column(None);
     }
 
     /// The project the cursor is on.
@@ -647,6 +684,8 @@ impl<'a> App<'a> {
                 self.log_scroll.follow();
             }
             KeyCode::Char('?') | KeyCode::F(1) => self.help = Some(Scroll::new()),
+            KeyCode::Char(' ') => self.toggle_mark(),
+            KeyCode::Backspace => self.clear_marks(),
             KeyCode::Char('t') => self.list_changes(),
             KeyCode::Char('D') => return self.look_closer(),
             KeyCode::Char('z') => return self.look_at_stashes(),
@@ -727,11 +766,14 @@ impl<'a> App<'a> {
 
     /// The remotes of the cursor's project to fetch: on a host's column those there, else all.
     fn fetch_selected(&mut self) -> Action<'a> {
-        let Some(report) = self.selected() else { return Action::None };
-        let mut jobs: Vec<Job<'a>> = fetches([report], None);
-        if let Some(Col::Place(i)) = self.column() {
-            let place: &Place = &self.survey.places[i];
-            jobs.retain(|job| report.remotes_in(place).any(|remote| remote.name == job.remote));
+        let mut jobs: Vec<Job<'a>> = Vec::new();
+        for report in self.aimed() {
+            let mut of: Vec<Job<'a>> = fetches([report], None);
+            if let Some(Col::Place(i)) = self.column() {
+                let place: &Place = &self.survey.places[i];
+                of.retain(|job| report.remotes_in(place).any(|remote| remote.name == job.remote));
+            }
+            jobs.extend(of);
         }
         self.fetch(jobs)
     }
@@ -924,17 +966,25 @@ impl<'a> App<'a> {
 
     /// The cursor's project as `want` has it; on a host's column, with its remote there and no other.
     fn sync_selected(&mut self, want: Want) -> Action<'a> {
-        let Some(report) = self.selected() else { return Action::None };
-        let project: &'a Project = report.project();
-        let remote: Option<String> = match self.remote_at_cursor() {
-            Some(None) => {
-                self.toast.info("no remote of the project there");
-                return Action::None;
-            }
-            Some(Some(remote)) => Some(remote.name.clone()),
-            None => None,
+        let aimed: Vec<&Report<'a>> = self.aimed();
+        let Some(Col::Place(i)) = self.column() else {
+            let projects: Vec<&'a Project> = aimed.into_iter().map(Report::project).collect();
+            return if projects.is_empty() { Action::None } else { self.start(Errand { projects, want }) };
         };
-        self.start(Errand { projects: vec![project], want: Want { remote, ..want } })
+        // those with a remote there, and what it is called: a sync names one remote for all it is of
+        let place: &Place = &self.survey.places[i];
+        let there: Vec<(&'a Project, String)> =
+            aimed.into_iter().filter_map(|report| Some((report.project(), report.remotes_in(place).next()?.name.clone()))).collect();
+        let Some(remote) = there.first().map(|(_, name)| name.clone()) else {
+            self.toast.info("no remote of the project there");
+            return Action::None;
+        };
+        if there.iter().any(|(_, name)| *name != remote) {
+            self.toast.warn("the remotes there are not called the same in the projects marked: one at a time");
+            return Action::None;
+        }
+        let projects: Vec<&'a Project> = there.into_iter().map(|(project, _)| project).collect();
+        self.start(Errand { projects, want: Want { remote: Some(remote), ..want } })
     }
 
     /// Every project listed as `want` has it.
@@ -1001,6 +1051,10 @@ impl<'a> App<'a> {
 
     /// The cursor's project, when it is not on this machine: from where the configuration says.
     fn clone_selected(&mut self) -> Action<'a> {
+        if self.marks() > 0 {
+            let aimed: Vec<&'a Project> = self.aimed().into_iter().filter(|report| missing(report)).map(Report::project).collect();
+            return self.clone_those(aimed, "every project marked is on this machine");
+        }
         let Some(report) = self.selected() else { return Action::None };
         let project: &'a Project = report.project();
         let why: Option<String> = match (&report.item.checkout, clone_of(project)) {
@@ -1019,17 +1073,16 @@ impl<'a> App<'a> {
 
     /// Every project listed that is not on this machine and can be cloned.
     fn clone_listed(&mut self) -> Action<'a> {
-        let missing: Vec<&'a Project> = self
-            .rows
-            .iter()
-            .filter_map(|row| self.report(row))
-            .filter(|report| matches!(report.item.checkout, Checkout::Missing) && !report.project().skip)
-            .map(Report::project)
-            .collect();
+        let listed: Vec<&'a Project> = self.rows.iter().filter_map(|row| self.report(row)).filter(|report| missing(report)).map(Report::project).collect();
+        self.clone_those(listed, "every project listed is on this machine")
+    }
+
+    /// Of `missing`, which are not on this machine, those that can be cloned; `none` is said when there are none missing.
+    fn clone_those(&mut self, missing: Vec<&'a Project>, none: &str) -> Action<'a> {
         let projects: Vec<&'a Project> = missing.iter().copied().filter(|project| clone_of(project).is_ok()).collect();
         if projects.is_empty() {
             self.toast.info(match missing.len() {
-                0 => "every project listed is on this machine".to_string(),
+                0 => none.to_string(),
                 n => format!("{n} not on this machine, and nothing to clone them with (L: the log says why)"),
             });
         }
@@ -1123,14 +1176,24 @@ impl<'a> App<'a> {
         if self.busy() {
             return Action::None;
         }
-        let Some(project) = self.selected().map(Report::project) else { return Action::None };
-        let hold: bool = !project.hold;
-        if let Err(e) = self.state.set_hold(&project.name, hold) {
-            return self.not_kept(e);
+        let projects: Vec<&'a Project> = self.aimed().into_iter().map(Report::project).collect();
+        if projects.is_empty() {
+            return Action::None;
         }
+        // of several, all are held unless all are already
+        let hold: bool = !projects.iter().all(|project| project.hold);
+        for project in &projects {
+            if let Err(e) = self.state.set_hold(&project.name, hold) {
+                return self.not_kept(e);
+            }
+        }
+        let whose: String = match projects.as_slice() {
+            [one] => one.name.clone(),
+            many => format!("{} projects", many.len()),
+        };
         self.toast.info(match hold {
-            true => format!("{}: held, and not pushed when everything is", project.name),
-            false => format!("{}: no longer held", project.name),
+            true => format!("{whose}: held, and not pushed when everything is"),
+            false => format!("{whose}: no longer held"),
         });
         Action::Reconfigure
     }
@@ -1233,6 +1296,11 @@ impl<'a> App<'a> {
             }
         }
     }
+}
+
+/// Whether the project of `report` is wanted on this machine and not on it.
+fn missing(report: &Report) -> bool {
+    matches!(report.item.checkout, Checkout::Missing) && !report.project().skip
 }
 
 /* ===== tests ============================================================== */
@@ -1858,6 +1926,40 @@ mod tests {
         _ = press(&mut app, KeyCode::Down);
         let Action::Look(look) = press(&mut app, KeyCode::Char('D')) else { panic!("no look") };
         assert_eq!((on(&app), look.what), ("beta", What::Tree));
+    }
+
+    #[test]
+    fn what_is_marked_is_what_a_key_for_one_project_is_about() {
+        let config = fake::config();
+        let state = State::default();
+        let mut app = App::new(&config, fake::survey(&config), &state);
+        // gamma and alpha: the mark goes on to the next project
+        _ = press(&mut app, KeyCode::Char(' '));
+        _ = press(&mut app, KeyCode::Char(' '));
+        assert_eq!((on(&app), app.marks()), ("beta", 2));
+        let Action::Fetch(jobs) = press(&mut app, KeyCode::Char('f')) else { panic!("no fetch") };
+        let mut of: Vec<&str> = jobs.iter().map(|job| job.project.name.as_str()).collect();
+        of.dedup();
+        assert_eq!(of, ["gamma", "alpha"], "not beta, which the cursor is on");
+
+        let Action::Fetch(_) = press(&mut app, KeyCode::Char('p')) else { panic!("no push") };
+        let names: Vec<&str> = app.pending.as_ref().unwrap().projects.iter().map(|project| project.name.as_str()).collect();
+        assert_eq!(names, ["gamma", "alpha"]);
+        app.pending = None;
+
+        // on a host's column: those with a remote there, when it is called the same
+        (0..5).for_each(|_| _ = press(&mut app, KeyCode::Right));
+        assert_eq!(press(&mut app, KeyCode::Char('y')), Action::None, "gamma's is origin there and alpha's backup");
+        assert!(app.toast.get().unwrap().1.contains("not called the same"));
+
+        // space again takes a mark away; backspace takes them all away, and the column
+        _ = press(&mut app, KeyCode::Up);
+        _ = press(&mut app, KeyCode::Char(' '));
+        assert_eq!((on(&app), app.marks()), ("beta", 1));
+        _ = press(&mut app, KeyCode::Backspace);
+        assert_eq!((app.marks(), app.column()), (0, None));
+        let Action::Fetch(jobs) = press(&mut app, KeyCode::Char('f')) else { panic!("no fetch") };
+        assert!(jobs.iter().all(|job| job.project.name == "beta"));
     }
 
     #[test]
