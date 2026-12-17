@@ -38,6 +38,10 @@ match = ["example.com", "ssh.example.com"]
 match = ["git.example.org"]
 note = "VPN"            # shown when the host cannot be reached
 
+# The groups, in the order they are listed in. A group needs no table:
+# one without is listed after those that have one.
+[group.tools]
+
 # One table per project. Only `path` is required.
 [project.foo]
 path = "~/src/foo"

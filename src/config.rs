@@ -11,8 +11,9 @@ list of projects shared between machines is included, and the file that
 includes it says what differs here (another `path`, a `skip`). A key
 nobody knows is an error, so a misspelt one never passes for a default.
 
-The file is a person's own: it is read, and [appended to](append_project)
-when they ask for a project to be added, and never rewritten.
+The file is a person's own: it is read, and written to only when they ask
+for something in it to be changed, by [crate::edit], which leaves the
+rest of it, its comments and its layout as they wrote them.
 */
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -112,6 +113,11 @@ pub struct Host {
     pub note: Option<String>,
 }
 
+/// A `[group.<name>]` table: a heading projects are listed under, there whether any is or not.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Group {}
+
 /// A `[project.<name>]` table as written, before it is checked.
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -133,6 +139,7 @@ struct RawConfig {
     include: Vec<String>,
     settings: Settings,
     host: IndexMap<String, Host>,
+    group: IndexMap<String, Group>,
     project: IndexMap<String, RawProject>,
 }
 
@@ -173,9 +180,13 @@ pub struct Project {
 pub struct Config {
     /// The file it came from, or would come from: where a project is added.
     pub file: PathBuf,
+    /// The files it was merged from, the included ones first and `file` last.
+    pub layers: Vec<PathBuf>,
     pub settings: Settings,
     /// The columns, in the order they were written.
     pub hosts: IndexMap<String, Host>,
+    /// The groups that have a table, in the order they were written: the order they are listed in.
+    pub groups: Vec<String>,
     pub projects: Vec<Project>,
     /// The label of each host name in `hosts`, in lower case.
     labels: HashMap<String, String>,
@@ -301,7 +312,12 @@ impl Config {
 
         let projects: Vec<Project> =
             raw.project.into_iter().map(|(name, raw)| Project::checked(name, raw)).collect::<Result<_>>()?;
-        Ok(Self { file, settings: raw.settings, hosts: raw.host, projects, labels })
+        let paths: Vec<PathBuf> = match layers.is_empty() {
+            true => vec![file.clone()],
+            false => layers.iter().map(|layer| layer.path.clone()).collect(),
+        };
+        let groups: Vec<String> = raw.group.into_keys().collect();
+        Ok(Self { file, layers: paths, settings: raw.settings, hosts: raw.host, groups, projects, labels })
     }
 
     /// The label of the column the remotes on `host` are in, if it has one.
@@ -371,6 +387,17 @@ pub fn render_urls(name: &str, urls: &Urls) -> Result<String> {
     toml::to_string(&doc).with_context(|| format!("the URLs of project {name:?} cannot be written as TOML"))
 }
 
+/// What goes between `before` and a table added after it: a blank line, after
+/// what is there, which may lack its closing newline.
+pub(crate) fn gap_after(before: &str) -> &'static str {
+    match before {
+        "" => "",
+        text if text.ends_with("\n\n") => "",
+        text if text.ends_with('\n') => "\n",
+        _ => "\n\n",
+    }
+}
+
 /**
 Add `project` to the end of the configuration file at `file`, which is
 made, with the directories above it, if it is not there. What the file
@@ -379,13 +406,7 @@ has is left as it is.
 pub fn append_project(file: &Path, name: &str, project: &NewProject) -> Result<()> {
     let table: String = render_project(name, project)?;
     let before: String = read_text_optional(file)?.unwrap_or_default();
-    // a blank line after what is there, which may lack its closing newline
-    let gap: &str = match before.as_str() {
-        "" => "",
-        text if text.ends_with("\n\n") => "",
-        text if text.ends_with('\n') => "\n",
-        _ => "\n\n",
-    };
+    let gap: &str = gap_after(&before);
     if let Some(dir) = file.parent() {
         fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
     }

@@ -6,7 +6,8 @@ use clap::Parser;
 use gitter::{
     args::{Cli, Cmd, Which},
     askpass::{ASKPASS_ENV, carry},
-    config::{Config, NewProject, OnDiverged, Project, Role, Urls, append_project, render_project, render_urls},
+    config::{Config, NewProject, OnDiverged, Project, Role, Urls, render_project, render_urls},
+    edit::Files,
     git,
     inventory::{Checkout, Place},
     paths::{RunDir, abbreviate_home, state_file},
@@ -585,7 +586,9 @@ fn add(config: &Config, dir: Option<&Path>, name: Option<String>, group: Option<
 
     let url: Option<Urls> = sources(&top, &git::remotes(&top)?);
     let project = NewProject { path: abbreviate_home(&top), group, hidden, url };
-    append_project(&config.file, &name, &project)?;
+    let mut files = Files::open(config)?;
+    files.add_project(&name, &project)?;
+    files.save()?;
     println!("added {name:?} ({}) to {}", project.path, config.file.display());
     Ok(())
 }

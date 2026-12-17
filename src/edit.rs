@@ -1,0 +1,667 @@
+// Copyright (c) 2026 Mikko Tanner. All rights reserved.
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+/*!
+Changes to the configuration files, each made where what it changes is
+written, with the rest of the file left as its owner wrote it: the
+comments, the blank lines, the order of what was not moved.
+
+A configuration is merged from several files, and a table may be spread
+over them (a project's `url` in a list shared between machines, its
+`path` in the file that includes the list). So:
+
+- a key that is written somewhere is changed in the last file that has
+  it, which is the one whose word counts; a key that is new goes where
+  the table's `path` is, or failing that where the table is;
+- a table that is renamed is renamed in every file that has it;
+- the order of projects and of groups is the order their tables first
+  appear in, so a table is moved among those of its own file only.
+
+Nothing is written before the files, as they would be, have been read
+back as a configuration: a change that would leave one that cannot be
+read is an error, and the files stay as they were.
+*/
+
+use anyhow::{Context, Result, anyhow, bail};
+use miniappkit::config::{Layer, read_text_optional};
+use std::{
+    ffi::OsString,
+    fs,
+    path::{Path, PathBuf},
+};
+use strum::{Display, IntoStaticStr};
+use toml_edit::{DocumentMut, Item, Table, Value};
+
+use crate::config::{Config, NewProject, gap_after, render_project};
+
+/// The key of a project's table that names its group.
+const GROUP_KEY: &str = "group";
+/// The key every project has, in the file that says where it is on this machine.
+const PATH_KEY: &str = "path";
+/// After the name of a file while it is written, beside it; renamed over it when it is whole.
+const PARTIAL: &str = ".tmp";
+/// Above the header of a table that is not the first thing in its file.
+const BLANK_LINE: &str = "\n";
+
+/// What a file has a table of for each one it names: `[project.<name>]`, `[group.<name>]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Display, IntoStaticStr)]
+#[strum(serialize_all = "lowercase")]
+pub enum Kind {
+    Project,
+    Group,
+}
+
+/// Where a table that is moved goes: next to another of its kind, by its name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Place<'n> {
+    Before(&'n str),
+    After(&'n str),
+}
+
+/// One file of a configuration.
+#[derive(Debug)]
+struct Doc {
+    path: PathBuf,
+    doc: DocumentMut,
+    /// The text it was read as, or was last written as.
+    read: String,
+}
+
+/// The files of a configuration, to be changed and then [saved](Files::save).
+#[derive(Debug)]
+pub struct Files {
+    /// The file that includes the others: the last of `docs`.
+    file: PathBuf,
+    docs: Vec<Doc>,
+}
+
+/// A table with a header of its own: where it stands in its file, and the keys that lead to it.
+type Header = (isize, Vec<String>);
+
+/// The first header of a file, and whether it had no blank line above it: it began the file.
+type Top = Option<(Vec<String>, bool)>;
+
+impl Kind {
+    fn key(self) -> &'static str {
+        self.into()
+    }
+}
+
+impl Place<'_> {
+    fn name(&self) -> &str {
+        match self {
+            Self::Before(name) | Self::After(name) => name,
+        }
+    }
+}
+
+impl Files {
+    /// The files `config` was merged from, as they are now; one that is not there is empty.
+    pub fn open(config: &Config) -> Result<Self> {
+        let docs: Vec<Doc> = config
+            .layers
+            .iter()
+            .map(|path| {
+                let read: String = read_text_optional(path)?.unwrap_or_default();
+                let doc: DocumentMut = read.parse().map_err(|e| anyhow!("{}: {e}", path.display()))?;
+                Ok(Doc { path: path.clone(), doc, read })
+            })
+            .collect::<Result<_>>()?;
+        if docs.is_empty() {
+            bail!("{}: a configuration of no files", config.file.display());
+        }
+        Ok(Self { file: config.file.clone(), docs })
+    }
+
+    /// The configuration the files would be read as, with what was changed.
+    pub fn config(&self) -> Result<Config> {
+        let layers: Vec<Layer> = self.docs.iter().map(|doc| Layer { path: doc.path.clone(), text: doc.doc.to_string() }).collect();
+        Config::from_layers(&layers, self.file.clone())
+    }
+
+    /**
+    Write the files that were changed, each whole or not at all, and
+    return the configuration they now are. Nothing is written if that
+    cannot be read.
+    */
+    pub fn save(&mut self) -> Result<Config> {
+        let config: Config = self.config().context("that would leave a configuration that cannot be read, so nothing was written")?;
+        for doc in &mut self.docs {
+            let text: String = doc.doc.to_string();
+            if text != doc.read {
+                write(&doc.path, &text)?;
+                doc.read = text;
+            }
+        }
+        Ok(config)
+    }
+
+    /// Whether any file has a table of `kind` called `name`.
+    pub fn has(&self, kind: Kind, name: &str) -> bool {
+        self.docs.iter().any(|doc| table(&doc.doc, kind, name).is_some())
+    }
+
+    fn known(&self, kind: Kind, name: &str) -> Result<()> {
+        match self.has(kind, name) {
+            true => Ok(()),
+            false => bail!("no {kind} {name:?} in the configuration"),
+        }
+    }
+
+    /// The file `key` of a table is written in, or would be: see the [module](self).
+    fn home(&self, kind: Kind, name: &str, key: &str) -> Result<usize> {
+        let last = |key: Option<&str>| {
+            self.docs.iter().rposition(|doc| match (table(&doc.doc, kind, name), key) {
+                (Some(table), Some(key)) => table.get(key).is_some(),
+                (found, None) => found.is_some(),
+                (None, _) => false,
+            })
+        };
+        last(Some(key)).or_else(|| last(Some(PATH_KEY))).or_else(|| last(None)).ok_or_else(|| anyhow!("no {kind} {name:?} in the configuration"))
+    }
+
+    /// Give `key` of the table `value`.
+    pub fn set(&mut self, kind: Kind, name: &str, key: &str, value: impl Into<Value>) -> Result<()> {
+        let at: usize = self.home(kind, name, key)?;
+        if let Some(table) = table_mut(&mut self.docs[at].doc, kind, name)? {
+            put(table, key, value.into());
+        }
+        Ok(())
+    }
+
+    /// Take `key` out of the table, wherever it is written.
+    pub fn unset(&mut self, kind: Kind, name: &str, key: &str) -> Result<()> {
+        self.known(kind, name)?;
+        for doc in &mut self.docs {
+            if let Some(table) = table_mut(&mut doc.doc, kind, name)? {
+                table.remove(key);
+            }
+        }
+        Ok(())
+    }
+
+    /// Call the table `new`, in every file that has it. A group's projects go with it.
+    pub fn rename(&mut self, kind: Kind, old: &str, new: &str) -> Result<()> {
+        if old == new {
+            return Ok(());
+        }
+        if new.is_empty() {
+            bail!("a {kind} needs a name");
+        }
+        if self.has(kind, new) {
+            bail!("there is a {kind} {new:?} already");
+        }
+        // a group no file has a table of is one all the same: its projects say so
+        if kind == Kind::Project {
+            self.known(kind, old)?;
+        }
+        for doc in &mut self.docs {
+            table_mut(&mut doc.doc, kind, old)?;
+            if let Some(all) = doc.doc.get_mut(kind.key()).and_then(Item::as_table_mut)
+                && let Some(item) = all.remove(old)
+            {
+                all.insert(new, item);
+            }
+        }
+        if kind == Kind::Group {
+            self.regroup(old, Some(new));
+        }
+        Ok(())
+    }
+
+    /// Every project that says it is of the group `old` says `new`, or nothing.
+    fn regroup(&mut self, old: &str, new: Option<&str>) {
+        for doc in &mut self.docs {
+            let Some(projects) = doc.doc.get_mut(Kind::Project.key()).and_then(Item::as_table_mut) else { continue };
+            for (_, item) in projects.iter_mut() {
+                let Some(project) = item.as_table_mut().filter(|project| project.get(GROUP_KEY).and_then(Item::as_str) == Some(old)) else { continue };
+                match new {
+                    Some(new) => put(project, GROUP_KEY, new.into()),
+                    None => _ = project.remove(GROUP_KEY),
+                }
+            }
+        }
+    }
+
+    /// Whether a project in some file says it is of `group`.
+    fn peopled(&self, group: &str) -> bool {
+        let of_it = |item: &Item| item.get(GROUP_KEY).and_then(Item::as_str) == Some(group);
+        self.docs
+            .iter()
+            .filter_map(|doc| doc.doc.get(Kind::Project.key()).and_then(Item::as_table))
+            .any(|projects| projects.iter().any(|(_, item)| of_it(item)))
+    }
+
+    /// Take the table out of every file that has it. A group must be empty.
+    pub fn remove(&mut self, kind: Kind, name: &str) -> Result<()> {
+        self.known(kind, name)?;
+        if kind == Kind::Group && self.peopled(name) {
+            bail!("the group {name:?} has projects: only an empty one is removed");
+        }
+        for doc in &mut self.docs {
+            table_mut(&mut doc.doc, kind, name)?;
+            let top: Top = top(&doc.doc);
+            let Some(all) = doc.doc.get_mut(kind.key()).and_then(Item::as_table_mut) else { continue };
+            all.remove(name);
+            if all.is_empty() {
+                doc.doc.remove(kind.key());
+            }
+            settle(&mut doc.doc, top);
+        }
+        Ok(())
+    }
+
+    /// One more project, at the end of the file that includes the others.
+    pub fn add_project(&mut self, name: &str, project: &NewProject) -> Result<()> {
+        if self.has(Kind::Project, name) {
+            bail!("there is a project {name:?} already");
+        }
+        let table: String = render_project(name, project)?;
+        let Some(doc) = self.docs.last_mut() else { return Ok(()) };
+        let before: String = doc.doc.to_string();
+        let text: String = format!("{before}{}{table}", gap_after(&before));
+        doc.doc = text.parse().map_err(|e| anyhow!("project {name:?} cannot be written: {e}"))?;
+        Ok(())
+    }
+
+    /**
+    One more group, with no projects yet: after the groups the file that
+    includes the others has, or before its projects if it has none.
+    */
+    pub fn add_group(&mut self, name: &str) -> Result<()> {
+        if name.is_empty() {
+            bail!("a group needs a name");
+        }
+        if self.has(Kind::Group, name) {
+            bail!("there is a group {name:?} already");
+        }
+        let Some(doc) = self.docs.last_mut().map(|doc| &mut doc.doc) else { return Ok(()) };
+        let all: Vec<Header> = headers(doc);
+        let of = |kind: Kind| all.iter().filter(move |(_, path)| path.first().is_some_and(|key| key == kind.key()));
+        // beside which table of the file it goes: none is at its end
+        let beside: Option<(bool, Vec<String>)> = match (of(Kind::Group).next_back(), of(Kind::Project).next()) {
+            (Some((_, last)), _) => Some((false, last.clone())),
+            (None, Some((_, first))) => Some((true, first.clone())),
+            (None, None) => None,
+        };
+
+        let mut table = Table::new();
+        table.set_position(all.last().map(|(at, _)| at + 1));
+        if !all.is_empty() || doc.as_table().iter().next().is_some() {
+            table.decor_mut().set_prefix(BLANK_LINE);
+        }
+        let mut groups = Table::new();
+        groups.set_implicit(true);
+        let Some(groups) = doc.entry(Kind::Group.key()).or_insert(Item::Table(groups)).as_table_mut() else {
+            bail!("the groups are written in a way that cannot be added to from here (not as [group.<name>] tables)");
+        };
+        groups.insert(name, Item::Table(table));
+        if let Some((before, path)) = beside {
+            reorder(doc, &[Kind::Group.key(), name], &path, before);
+        }
+        Ok(())
+    }
+
+    /// A table for each group of `names` that has none, in that order: so that each can be moved.
+    pub fn ensure_groups<'n>(&mut self, names: impl IntoIterator<Item = &'n str>) -> Result<()> {
+        names.into_iter().filter(|name| !self.has(Kind::Group, name)).collect::<Vec<&str>>().into_iter().try_for_each(|name| self.add_group(name))
+    }
+
+    /**
+    Move the table next to another of its kind. Where the two first
+    appear must be the same file: the order is the order of first
+    appearance, and a table is not carried from one file to another.
+    */
+    pub fn shift(&mut self, kind: Kind, name: &str, place: Place) -> Result<()> {
+        let other: &str = place.name();
+        if name == other {
+            return Ok(());
+        }
+        let first = |name: &str| {
+            self.docs.iter().position(|doc| table(&doc.doc, kind, name).is_some()).ok_or_else(|| anyhow!("no {kind} {name:?} in the configuration"))
+        };
+        let (at, there): (usize, usize) = (first(name)?, first(other)?);
+        if at != there {
+            bail!(
+                "{name} is in {} and {other} in {}: the order is each file's own, so move the table by hand",
+                self.docs[at].path.display(),
+                self.docs[there].path.display()
+            );
+        }
+        let doc: &mut DocumentMut = &mut self.docs[at].doc;
+        table_mut(doc, kind, name)?;
+        let other: [String; 2] = [kind.key().to_string(), other.to_string()];
+        reorder(doc, &[kind.key(), name], &other, matches!(place, Place::Before(_)));
+        Ok(())
+    }
+}
+
+/* ===== tables ============================================================== */
+
+/// The table of `kind` called `name` in `doc`, however it is written.
+fn table<'d>(doc: &'d DocumentMut, kind: Kind, name: &str) -> Option<&'d Item> {
+    doc.get(kind.key())?.get(name)
+}
+
+/// The same to be changed, which only a table under a header of its own can be.
+fn table_mut<'d>(doc: &'d mut DocumentMut, kind: Kind, name: &str) -> Result<Option<&'d mut Table>> {
+    // by the tables' own lookup: an item's would put an empty one there
+    match doc.get_mut(kind.key()).and_then(Item::as_table_like_mut).and_then(|all| all.get_mut(name)) {
+        None => Ok(None),
+        Some(Item::Table(table)) if !table.is_dotted() => Ok(Some(table)),
+        Some(_) => bail!("{kind} {name:?} is written in a way that cannot be changed from here (not as a [{kind}.<name>] table)"),
+    }
+}
+
+/// `key = value` in `table`, with whatever was written around the value it had: a comment after it.
+fn put(table: &mut Table, key: &str, mut value: Value) {
+    if let Some(Item::Value(old)) = table.get(key) {
+        *value.decor_mut() = old.decor().clone();
+    }
+    table.insert(key, Item::Value(value));
+}
+
+/// Every table of `doc` that has a header of its own, in the order they stand in.
+fn headers(doc: &DocumentMut) -> Vec<Header> {
+    fn walk(table: &Table, path: &mut Vec<String>, found: &mut Vec<Header>) {
+        for (key, item) in table.iter() {
+            let Item::Table(child) = item else { continue };
+            path.push(key.to_string());
+            if let Some(at) = child.position().filter(|_| !child.is_implicit() && !child.is_dotted()) {
+                found.push((at, path.clone()));
+            }
+            walk(child, path, found);
+            path.pop();
+        }
+    }
+    let mut found: Vec<Header> = Vec::new();
+    walk(doc.as_table(), &mut Vec::new(), &mut found);
+    found.sort_by_key(|(at, _)| *at);
+    found
+}
+
+fn table_at<'d>(doc: &'d mut DocumentMut, path: &[String]) -> Option<&'d mut Table> {
+    path.iter().try_fold(doc.as_table_mut(), |table, key| table.get_mut(key)?.as_table_mut())
+}
+
+/// What is written above the header of `table`: blank lines and comments.
+fn above(table: &Table) -> String {
+    table.decor().prefix().and_then(|prefix| prefix.as_str()).unwrap_or_default().to_string()
+}
+
+/// The first header of `doc` as it is before a change.
+fn top(doc: &DocumentMut) -> Top {
+    let (_, path) = headers(doc).into_iter().next()?;
+    let flush: bool = path.iter().try_fold(doc.as_table(), |table, key| table.get(key)?.as_table()).is_some_and(|table| !above(table).starts_with('\n'));
+    Some((path, flush))
+}
+
+/**
+After a change of what stands where in `doc`: the table that began the
+file and no longer does gets the blank line the others have above them,
+and the one that begins it now loses its own.
+*/
+fn settle(doc: &mut DocumentMut, before: Top) {
+    let Some((was, true)) = before else { return };
+    let Some((_, now)) = headers(doc).into_iter().next() else { return };
+    if now == was {
+        return;
+    }
+    if let Some(table) = table_at(doc, &was) {
+        let prefix: String = format!("{BLANK_LINE}{}", above(table));
+        table.decor_mut().set_prefix(prefix);
+    }
+    if let Some(table) = table_at(doc, &now) {
+        let prefix: String = above(table).trim_start_matches('\n').to_string();
+        table.decor_mut().set_prefix(prefix);
+    }
+}
+
+/**
+Move the table at `moved`, with the tables under it, to stand right
+before or right after the table at `other` and the tables under that.
+*/
+fn reorder(doc: &mut DocumentMut, moved: &[&str], other: &[String], before: bool) {
+    let top: Top = top(doc);
+    let under = |path: &[String], of: &[String]| path.len() >= of.len() && path[..of.len()] == *of;
+    let moved: Vec<String> = moved.iter().map(|key| key.to_string()).collect();
+    let (taken, mut rest): (Vec<Header>, Vec<Header>) = headers(doc).into_iter().partition(|(_, path)| under(path, &moved));
+    let at: usize = match before {
+        true => rest.iter().position(|(_, path)| under(path, other)),
+        false => rest.iter().rposition(|(_, path)| under(path, other)).map(|last| last + 1),
+    }
+    .unwrap_or(rest.len());
+    rest.splice(at..at, taken);
+    for (i, (_, path)) in rest.iter().enumerate() {
+        if let Some(table) = table_at(doc, path) {
+            table.set_position(isize::try_from(i).ok());
+        }
+    }
+    settle(doc, top);
+}
+
+/// Write `text` as the file at `path`: beside it first, then over it, so it is whole or as it was.
+fn write(path: &Path, text: &str) -> Result<()> {
+    // a link stays a link: what it names is what is written
+    let real: PathBuf = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if let Some(dir) = real.parent() {
+        fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
+    }
+    let mut name: OsString = real.file_name().map(OsString::from).ok_or_else(|| anyhow!("{}: not a file", real.display()))?;
+    name.push(PARTIAL);
+    let partial: PathBuf = real.with_file_name(name);
+    fs::write(&partial, text).with_context(|| format!("cannot write {}", partial.display()))?;
+    if let Ok(meta) = fs::metadata(&real) {
+        _ = fs::set_permissions(&partial, meta.permissions());
+    }
+    fs::rename(&partial, &real).with_context(|| format!("cannot write {}", real.display()))
+}
+
+/* ===== tests =============================================================== */
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+    use tempfile::{TempDir, tempdir};
+
+    const SHARED: &str = "\
+# what every machine has
+[project.foo]
+path = \"/srv/src/foo\"
+group = \"tools\" # for now
+url = \"git@example.com:alice/foo.git\"
+
+# the second
+[project.bar]
+path = \"/srv/src/bar\"
+
+[project.bar.url]
+origin = \"git@example.com:alice/bar.git\"
+";
+
+    const MAIN: &str = "\
+include = [\"shared.toml\"]
+
+[settings]
+stale_after = \"2h\"
+
+# here it is elsewhere
+[project.foo]
+path = \"/home/alice/foo\"
+
+[project.baz]
+path = \"/srv/src/baz\"
+group = \"libs\"
+
+[project.qux]
+path = \"/srv/src/qux\"
+group = \"tools\"
+";
+
+    /// A configuration of two files, and the directory they are in.
+    fn files() -> (TempDir, Config) {
+        let tmp = tempdir().unwrap();
+        fs::write(tmp.path().join("shared.toml"), SHARED).unwrap();
+        fs::write(tmp.path().join("config.toml"), MAIN).unwrap();
+        let config = Config::load(Some(&tmp.path().join("config.toml"))).unwrap();
+        (tmp, config)
+    }
+
+    fn text(tmp: &TempDir, name: &str) -> String {
+        fs::read_to_string(tmp.path().join(name)).unwrap()
+    }
+
+    fn names(config: &Config) -> Vec<&str> {
+        config.projects.iter().map(|project| project.name.as_str()).collect()
+    }
+
+    #[test]
+    fn a_key_is_changed_where_it_is_written_and_a_new_one_goes_where_the_path_is() {
+        let (tmp, config) = files();
+        let mut files = Files::open(&config).unwrap();
+        files.set(Kind::Project, "foo", "group", "libs").unwrap();
+        files.set(Kind::Project, "foo", "hidden", true).unwrap();
+        files.set(Kind::Project, "bar", "group", "tools").unwrap();
+        let config = files.save().unwrap();
+
+        let foo = config.project("foo").unwrap();
+        assert_eq!((foo.group.as_deref(), foo.hidden), (Some("libs"), true));
+        assert_eq!(config.project("bar").unwrap().group.as_deref(), Some("tools"));
+        // the group was the shared file's word, with the comment after it; the path is this file's
+        assert_eq!(text(&tmp, "shared.toml"), SHARED.replace("\"tools\" # for now", "\"libs\" # for now").replace("src/bar\"\n", "src/bar\"\ngroup = \"tools\"\n"));
+        assert_eq!(text(&tmp, "config.toml"), MAIN.replace("alice/foo\"\n", "alice/foo\"\nhidden = true\n"));
+
+        let mut files = Files::open(&config).unwrap();
+        files.unset(Kind::Project, "foo", "hidden").unwrap();
+        files.unset(Kind::Project, "foo", "group").unwrap();
+        let config = files.save().unwrap();
+        assert_eq!(text(&tmp, "config.toml"), MAIN);
+        assert_eq!(config.project("foo").unwrap().group, None);
+        assert!(Files::open(&config).unwrap().set(Kind::Project, "nobody", "hidden", true).is_err());
+    }
+
+    #[test]
+    fn a_project_is_renamed_in_every_file_and_stays_where_it_was() {
+        let (tmp, config) = files();
+        let mut files = Files::open(&config).unwrap();
+        assert!(files.rename(Kind::Project, "foo", "bar").is_err(), "there is a bar");
+        files.rename(Kind::Project, "foo", "foo.two").unwrap();
+        let config = files.save().unwrap();
+        assert_eq!(names(&config), ["foo.two", "bar", "baz", "qux"]);
+        assert_eq!(config.project("foo.two").unwrap().path, Path::new("/home/alice/foo"));
+        assert_eq!(text(&tmp, "shared.toml"), SHARED.replace("[project.foo]", "[project.\"foo.two\"]"));
+        assert_eq!(text(&tmp, "config.toml"), MAIN.replace("[project.foo]", "[project.\"foo.two\"]"));
+    }
+
+    #[test]
+    fn a_project_moves_among_those_of_its_file_with_its_comments_and_what_is_under_it() {
+        let (tmp, config) = files();
+        let mut files = Files::open(&config).unwrap();
+        files.shift(Kind::Project, "bar", Place::Before("foo")).unwrap();
+        let moved = files.save().unwrap();
+        assert_eq!(names(&moved), ["bar", "foo", "baz", "qux"]);
+        assert_eq!(
+            text(&tmp, "shared.toml"),
+            "\
+# the second
+[project.bar]
+path = \"/srv/src/bar\"
+
+[project.bar.url]
+origin = \"git@example.com:alice/bar.git\"
+
+# what every machine has
+[project.foo]
+path = \"/srv/src/foo\"
+group = \"tools\" # for now
+url = \"git@example.com:alice/foo.git\"
+"
+        );
+
+        // and back
+        let mut files = Files::open(&moved).unwrap();
+        files.shift(Kind::Project, "bar", Place::After("foo")).unwrap();
+        files.shift(Kind::Project, "qux", Place::Before("baz")).unwrap();
+        let back = files.save().unwrap();
+        assert_eq!(names(&back), ["foo", "bar", "qux", "baz"]);
+        assert_eq!(text(&tmp, "shared.toml"), SHARED);
+        assert!(text(&tmp, "config.toml").starts_with("include = [\"shared.toml\"]\n\n[settings]\nstale_after = \"2h\"\n\n# here it is elsewhere\n[project.foo]"));
+
+        // foo and bar first appear in the shared file, baz in the other
+        let error = Files::open(&back).unwrap().shift(Kind::Project, "baz", Place::Before("bar")).unwrap_err();
+        assert!(format!("{error:#}").contains("move the table by hand"), "{error:#}");
+    }
+
+    #[test]
+    fn groups_are_added_renamed_ordered_and_removed_when_empty() {
+        let (tmp, config) = files();
+        let mut files = Files::open(&config).unwrap();
+        files.ensure_groups(["tools", "libs"]).unwrap();
+        files.add_group("new").unwrap();
+        let config = files.save().unwrap();
+        assert_eq!(config.groups, ["tools", "libs", "new"]);
+        assert!(text(&tmp, "config.toml").contains("stale_after = \"2h\"\n\n[group.tools]\n\n[group.libs]\n\n[group.new]\n\n# here it is elsewhere\n[project.foo]"), "{}", text(&tmp, "config.toml"));
+
+        let mut files = Files::open(&config).unwrap();
+        files.shift(Kind::Group, "new", Place::Before("tools")).unwrap();
+        files.rename(Kind::Group, "tools", "kit").unwrap();
+        assert!(files.remove(Kind::Group, "kit").is_err(), "it has projects");
+        files.remove(Kind::Group, "new").unwrap();
+        let config = files.save().unwrap();
+        assert_eq!(config.groups, ["kit", "libs"]);
+        // its projects went with it, in whichever file says so
+        let of = |name: &str| config.project(name).unwrap().group.as_deref();
+        assert_eq!((of("foo"), of("qux"), of("baz")), (Some("kit"), Some("kit"), Some("libs")));
+        assert!(text(&tmp, "shared.toml").contains("group = \"kit\" # for now"));
+    }
+
+    #[test]
+    fn a_project_is_added_at_the_end_and_one_taken_out_of_every_file() {
+        let (tmp, config) = files();
+        let mut files = Files::open(&config).unwrap();
+        let new = NewProject { path: "/srv/src/new".into(), group: Some("libs".into()), hidden: false, url: None };
+        assert!(files.add_project("foo", &new).is_err());
+        files.add_project("new", &new).unwrap();
+        files.remove(Kind::Project, "foo").unwrap();
+        let config = files.save().unwrap();
+        assert_eq!(names(&config), ["bar", "baz", "qux", "new"]);
+        assert!(text(&tmp, "config.toml").ends_with("group = \"tools\"\n\n[project.new]\npath = \"/srv/src/new\"\ngroup = \"libs\"\n"));
+        assert!(text(&tmp, "shared.toml").starts_with("# the second\n[project.bar]"), "{}", text(&tmp, "shared.toml"));
+        assert!(!text(&tmp, "config.toml").contains("elsewhere"));
+    }
+
+    #[test]
+    fn what_cannot_be_read_back_is_not_written_and_a_link_stays_a_link() {
+        let (tmp, config) = files();
+        let mut files = Files::open(&config).unwrap();
+        files.unset(Kind::Project, "baz", "path").unwrap();
+        let error = files.save().unwrap_err();
+        assert!(format!("{error:#}").contains("nothing was written"), "{error:#}");
+        assert_eq!(text(&tmp, "config.toml"), MAIN);
+
+        // a file that is a link to one kept elsewhere
+        let kept = tmp.path().join("kept.toml");
+        fs::rename(tmp.path().join("shared.toml"), &kept).unwrap();
+        symlink(&kept, tmp.path().join("shared.toml")).unwrap();
+        let mut files = Files::open(&config).unwrap();
+        files.set(Kind::Project, "bar", "hidden", true).unwrap();
+        files.save().unwrap();
+        assert!(fs::symlink_metadata(tmp.path().join("shared.toml")).unwrap().file_type().is_symlink());
+        assert!(fs::read_to_string(&kept).unwrap().contains("hidden = true"));
+        assert!(!tmp.path().join("kept.toml.tmp").exists());
+    }
+
+    #[test]
+    fn a_configuration_with_no_file_yet_gets_one() {
+        let tmp = tempdir().unwrap();
+        let file = tmp.path().join("deep").join("config.toml");
+        let config = Config::from_layers(&[], file.clone()).unwrap();
+        let mut files = Files::open(&config).unwrap();
+        files.add_group("tools").unwrap();
+        files.add_project("foo", &NewProject { path: "/srv/src/foo".into(), group: Some("tools".into()), hidden: false, url: None }).unwrap();
+        let config = files.save().unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "[group.tools]\n\n[project.foo]\npath = \"/srv/src/foo\"\ngroup = \"tools\"\n");
+        assert_eq!((names(&config), config.groups.as_slice()), (vec!["foo"], &["tools".to_string()][..]));
+    }
+}

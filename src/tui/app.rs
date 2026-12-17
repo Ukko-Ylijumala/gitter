@@ -452,7 +452,8 @@ impl<'a> App<'a> {
         let group = |i: usize| self.survey.reports[i].project().group.as_deref();
         let mut rows: Vec<Row> = Vec::with_capacity(listed.len());
         if self.grouped && listed.iter().any(|&i| group(i).is_some()) {
-            // the ungrouped first, then each group where its first project is in the configuration
+            // the ungrouped first, then the groups the configuration has tables of, in their order,
+            // then each of the others where its first project is in the configuration
             rows.extend(listed.iter().filter(|&&i| group(i).is_none()).map(|&i| Row::Project(i)));
             let mut groups: Vec<(usize, &str)> = Vec::new();
             for &i in &listed {
@@ -463,7 +464,8 @@ impl<'a> App<'a> {
                     groups.push((first, name));
                 }
             }
-            groups.sort_by_key(|(first, _)| *first);
+            let tabled = |name: &str| self.config.groups.iter().position(|group| group == name);
+            groups.sort_by_key(|(first, name)| (tabled(name).is_none(), tabled(name), *first));
             for (_, name) in groups {
                 rows.push(Row::Group(name.to_string()));
                 rows.extend(listed.iter().filter(|&&i| group(i) == Some(name)).map(|&i| Row::Project(i)));
