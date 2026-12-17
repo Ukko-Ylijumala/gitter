@@ -20,16 +20,17 @@ use ratatui::{
 use std::time::{Duration, SystemTime};
 use strum::IntoEnumIterator;
 
-use super::app::{App, Col, Dialog, Diverged, Errand, Row, columns};
+use super::app::{App, Col, Dialog, Diverged, Errand, Row, TagList, columns};
 use crate::{
     config::{Project, Role},
     branch::Listed,
+    tag::Listed as Tagged,
     inventory::{Checkout, Place, RemoteInfo},
     look::{Mark, Page},
     paths::abbreviate_home,
     report::{NONE, Report, against, age, ago, committed},
     status::{Against, Branch, Change, Standing, Status},
-    sweep::{HostState, JobState, Skip},
+    sweep::{HostState, Job, JobState, Op, Skip},
     sync::{Act, Plan},
 };
 
@@ -61,6 +62,7 @@ static MIRROR_MARK: &str = " m";
 const CHANGES_SHOWN: usize = 8;
 static CHANGES_KEYS: &str = "↑ ↓ scroll · Esc closes";
 static BRANCHES_KEYS: &str = "↑ ↓ choose · Enter switch to it · n a new one, from here · Esc closes";
+static TAGS_KEYS: &str = "↑ ↓ scroll · c ask the remotes again · p push what they lack · Esc closes";
 static GROUPS_KEYS: &str = "↑ ↓ choose · n new · r rename · x remove, when empty · Ctrl-↑ Ctrl-↓ move · Esc closes";
 static PAGE_KEYS: &str = "↑ ↓ PgUp PgDn scroll · ← → sideways · Esc closes";
 /// Before a remote's URL, on the line under its name.
@@ -147,6 +149,8 @@ static HELP: &str = "\
  P               push every project listed everywhere: before leaving this machine
  c               clone the project, when it is not on this machine: from the url the configuration has for it
  C               clone every project listed that is not here
+ T               the project's tags, and which of them each remote has: asked of the remotes then. p pushes
+                   the ones a remote lacks, when that is agreed to; one it has as something else is left
  b               the project's branches, its own and those only a remote has: Enter switches to one, n makes a
                    new one. What git would write over stays, and the branch with it
  e               the project's name, its group, whether it is hidden, and its remotes, to be changed: in the
@@ -240,6 +244,15 @@ pub fn draw(frame: &mut Frame, app: &mut App, now: SystemTime) {
         if let Some(editor) = &list.naming {
             frame.render_widget(InputDialog::new("a new branch, from what is checked out", "its name:", editor).hint("Enter makes it, Esc not now"), frame.area());
         }
+    }
+    if let Some(list) = &mut app.tags {
+        let title: String = format!("{}: {}", list.project.name, plural(list.listed.len(), "tag"));
+        let footer: String = match &list.pushing {
+            Some(pushes) => format!("push {}?  Enter go · Esc not now", tag_pushes(pushes)),
+            None => TAGS_KEYS.to_string(),
+        };
+        let popup = HelpPopup::new(tags_text(list, now)).title(title).style(Color::Yellow).footer(footer);
+        frame.render_stateful_widget(popup, frame.area(), &mut list.scroll);
     }
     if let Some(list) = &app.groups {
         let popup = HelpPopup::new(groups_text(&app.group_names(), list.on.as_deref())).title("groups").style(Color::Yellow).footer(GROUPS_KEYS);
@@ -614,6 +627,60 @@ fn branches_text(listed: &[Listed], at: usize, now: SystemTime) -> Text<'static>
         ])
     };
     Text::from(listed.iter().enumerate().map(line).collect::<Vec<Line>>())
+}
+
+/// What the pushes of tags `pushes` are of: how many to which remote.
+fn tag_pushes(pushes: &[Job]) -> String {
+    let of = |job: &Job| match &job.op {
+        Op::PushTags(names) => format!("{} to {}", plural(names.len(), "tag"), job.remote),
+        _ => job.remote.clone(),
+    };
+    pushes.iter().map(of).collect::<Vec<String>>().join(", ")
+}
+
+/**
+The tags of a project, the newest first, each with where it stands on the
+remotes: which lack it, which have another by its name, which have not
+said. Then the ones only a remote has, faint.
+*/
+fn tags_text(list: &TagList, now: SystemTime) -> Text<'static> {
+    let mut lines: Vec<Line> = Vec::new();
+    let elsewhere: Vec<(&str, Vec<&str>)> = list.elsewhere();
+    let names = list.listed.iter().map(|tag| tag.name.as_str()).chain(elsewhere.iter().map(|(name, _)| *name));
+    let name_w: usize = names.map(|name| name.chars().count()).max().unwrap_or(0);
+    let age_w: usize = list.listed.iter().map(|tag| ago(tag.made(), now).chars().count()).max().unwrap_or(0);
+    // where each stands, in words: the widest of them is the width of their column
+    let stands = |tag: &Tagged| -> Vec<(String, Style)> {
+        let (absent, differs, unasked) = list.standing(tag);
+        let parts = [(absent, "not on", AHEAD), (differs, "another on", BAD), (unasked, "not known on", DIM)];
+        let said: Vec<(String, Style)> = parts
+            .into_iter()
+            .filter(|(remotes, ..)| !remotes.is_empty())
+            .map(|(remotes, word, style)| (format!("{word} {}  ", remotes.join(", ")), style))
+            .collect();
+        match (said.is_empty(), list.remotes.is_empty()) {
+            (false, _) => said,
+            (true, true) => vec![("no remote to be on  ".to_string(), DIM)],
+            (true, false) => vec![("on every remote  ".to_string(), GOOD)],
+        }
+    };
+    let standing: Vec<Vec<(String, Style)>> = list.listed.iter().map(stands).collect();
+    let wide = |stands: &Vec<(String, Style)>| stands.iter().map(|(text, _)| text.chars().count()).sum::<usize>();
+    let standing_w: usize = standing.iter().map(wide).max().unwrap_or(0);
+    for (tag, stands) in list.listed.iter().zip(standing) {
+        let pad: usize = standing_w - wide(&stands);
+        let mut line: Vec<Span> = vec![Span::raw(format!("  {:<name_w$}  ", tag.name)), Span::styled(format!("{:<age_w$}  ", ago(tag.made(), now)), DIM)];
+        line.extend(stands.into_iter().map(|(text, style)| Span::styled(text, style)));
+        line.push(Span::styled(format!("{:pad$}{}", "", tag.subject), DIM));
+        lines.push(Line::from(line));
+    }
+    for (name, remotes) in elsewhere {
+        lines.push(Line::styled(format!("  {name:<name_w$}  {:<age_w$}  only on {}", "", remotes.join(", ")), DIM));
+    }
+    if lines.is_empty() {
+        lines.push(Line::styled("  no tags, here or on a remote that has answered", DIM));
+    }
+    Text::from(lines)
 }
 
 /// The groups in the order they are listed in, each with how many projects it has; `on` is the cursor's.
@@ -1065,6 +1132,28 @@ mod tests {
     }
 
     #[test]
+    fn the_tags_are_listed_with_the_remotes_that_lack_them() {
+        let config = fake::config();
+        let state = State::default();
+        let mut app = App::new(&config, fake::survey(&config), &state);
+        let tagged = |name: &str, id: &str| Tagged { name: name.to_string(), id: id.to_string(), made: 0, subject: format!("version {name}") };
+        _ = app.show_tags(&config.projects[0], Ok(vec![tagged("v3", "3"), tagged("v2", "2"), tagged("v1", "1")]));
+        let screen = render(&mut app, 130, 20);
+        assert!(screen.iter().any(|line| line.contains(": 3 tags ─")), "{screen:#?}");
+        assert!(line_with(&screen, "  v3 ").contains("not known on origin"), "{screen:#?}");
+
+        let there = [("v1", "1"), ("v2", "x"), ("old", "0")].into_iter().map(|(name, id)| (name.to_string(), id.to_string())).collect();
+        app.sweep_event(Event::Tags { project: "gamma", remote: "origin".to_string(), there });
+        let screen = render(&mut app, 130, 20);
+        assert!(line_with(&screen, "  v3 ").contains("not on origin"), "{screen:#?}");
+        assert!(line_with(&screen, "  v2 ").contains("another on origin"), "{screen:#?}");
+        assert!(line_with(&screen, "  v1 ").contains("on every remote") && line_with(&screen, "  v1 ").contains("  version v1 "), "{screen:#?}");
+        assert!(line_with(&screen, "  old ").contains("only on origin"), "{screen:#?}");
+        press(&mut app, KeyCode::Char('p'));
+        assert!(render(&mut app, 130, 20).iter().any(|line| line.contains("push 1 tag to origin?")));
+    }
+
+    #[test]
     fn the_help_is_drawn_over_it_all() {
         let config = fake::config();
         let state = State::default();
@@ -1075,7 +1164,7 @@ mod tests {
         assert!(line_with(&screen, "sync the project").contains(" y  "));
         // longer than the screen: the rest is a page down
         assert!(!screen.iter().any(|line| line.contains("never merged")));
-        press(&mut app, KeyCode::PageDown);
+        press(&mut app, KeyCode::End);
         let screen = render(&mut app, 130, 30);
         assert!(line_with(&screen, "never merged").contains("a mirror: pushed to, never merged from"));
     }

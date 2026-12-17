@@ -37,8 +37,9 @@ use crate::{
     report::{Report, Survey, against},
     state::State,
     status::{Against, Standing},
-    sweep::{Event, HostState, Job, JobState, Kind, Skip, clone_of, fetches, fetches_for},
+    sweep::{Event, HostState, Job, JobState, Kind, Op, Skip, clone_of, fetches, fetches_for},
     sync::{Plan, Resolve, Want, Why, plan},
+    tag::{self, Standing as TagStanding, There},
 };
 
 /// The columns before the hosts' and after them.
@@ -113,6 +114,8 @@ pub enum Action<'a> {
     Branches(&'a Project),
     /// Check a branch out there; how that went is [said](App::switched).
     Switch(&'a Project, Target),
+    /// List the tags of a project's repository, to be [put up](App::show_tags).
+    Tags(&'a Project),
 }
 
 /// A sync that was asked for: of which projects, and how far it goes.
@@ -176,6 +179,20 @@ pub struct BranchList<'a> {
     pub naming: Option<LineEditor>,
 }
 
+/// The tags of a project, and which of them the remotes that were asked have.
+#[derive(Debug)]
+pub struct TagList<'a> {
+    pub project: &'a Project,
+    pub listed: Vec<tag::Listed>,
+    /// The remotes a tag may be pushed to, each a name and a URL, in the repository's order.
+    pub remotes: Vec<(String, String)>,
+    /// What each remote that has answered said it has, by the remote's name.
+    pub there: HashMap<String, There>,
+    pub scroll: Scroll,
+    /// The pushes that wait for a go-ahead.
+    pub pushing: Option<Vec<Job<'a>>>,
+}
+
 /// A project to be added, as far as it is typed.
 #[derive(Debug)]
 pub struct AddForm {
@@ -199,6 +216,8 @@ pub struct Tally {
     pub fetched: usize,
     pub pushed: usize,
     pub cloned: usize,
+    /// How many remotes said which tags they have.
+    pub asked: usize,
     pub failed: usize,
     pub skipped: usize,
     /// Steps of a sync that needed no remote: done, and not.
@@ -243,6 +262,8 @@ pub struct App<'a> {
     pub groups: Option<GroupList>,
     /// The branches of the cursor's project, when they are up.
     pub branches: Option<BranchList<'a>>,
+    /// The tags of the cursor's project, when they are up.
+    pub tags: Option<TagList<'a>>,
     /// A closer look at a project, when one is up.
     pub page: Option<(Page, Scroll)>,
     pub toast: Toast,
@@ -258,6 +279,8 @@ pub struct App<'a> {
     pub sweeping: bool,
     pub syncing: bool,
     pub cloning: bool,
+    /// Whether what is under way, or was last, is a fetch and nothing else.
+    fetching: bool,
     pub tally: Tally,
     /// The configuration as its files have it, without what was toggled here.
     pub base: &'a Config,
@@ -277,6 +300,59 @@ pub struct App<'a> {
     /// Whether that is what ssh asked last, again: the answer was not it.
     pub asked_again: bool,
     last_prompt: Option<String>,
+}
+
+impl<'a> TagList<'a> {
+    /// The tags here that the remote called `remote` said it has none of; nothing of one that has not answered.
+    pub fn lacking(&self, remote: &str) -> Vec<String> {
+        let Some(there) = self.there.get(remote) else { return Vec::new() };
+        self.listed.iter().filter(|tag| tag.on(there) == TagStanding::Absent).map(|tag| tag.name.clone()).collect()
+    }
+
+    /// The remotes by how the tag `tag` stands on each: those that lack it, have another by its name, have not answered.
+    pub fn standing(&self, tag: &tag::Listed) -> (Vec<&str>, Vec<&str>, Vec<&str>) {
+        let (mut absent, mut differs, mut unasked): (Vec<&str>, Vec<&str>, Vec<&str>) = Default::default();
+        for (remote, _) in &self.remotes {
+            match self.there.get(remote).map(|there| tag.on(there)) {
+                Some(TagStanding::Same) => {}
+                Some(TagStanding::Absent) => absent.push(remote),
+                Some(TagStanding::Differs) => differs.push(remote),
+                None => unasked.push(remote),
+            }
+        }
+        (absent, differs, unasked)
+    }
+
+    /// The tags only remotes have, by name, each with the remotes that have it.
+    pub fn elsewhere(&self) -> Vec<(&str, Vec<&str>)> {
+        let mut only: Vec<(&str, Vec<&str>)> = Vec::new();
+        for (remote, _) in &self.remotes {
+            let Some(there) = self.there.get(remote) else { continue };
+            for name in there.keys().filter(|name| !self.listed.iter().any(|tag| tag.name == **name)) {
+                match only.iter_mut().find(|(known, _)| known == name) {
+                    Some((_, on)) => on.push(remote),
+                    None => only.push((name, vec![remote])),
+                }
+            }
+        }
+        only.sort_unstable();
+        only
+    }
+
+    /// The jobs that ask the remotes which tags they have.
+    fn asks(&self) -> Vec<Job<'a>> {
+        self.jobs(|_| Some(Op::Tags))
+    }
+
+    /// The jobs that push to each remote that has answered the tags it lacks.
+    fn pushes(&self) -> Vec<Job<'a>> {
+        self.jobs(|remote| Some(self.lacking(remote)).filter(|names| !names.is_empty()).map(Op::PushTags))
+    }
+
+    fn jobs(&self, op: impl Fn(&str) -> Option<Op>) -> Vec<Job<'a>> {
+        let job = |(remote, url): &(String, String)| Some(Job { project: self.project, remote: remote.clone(), url: url.clone(), op: op(remote)? });
+        self.remotes.iter().filter_map(job).collect()
+    }
 }
 
 impl Tally {
@@ -376,6 +452,7 @@ impl<'a> App<'a> {
             follow: None,
             groups: None,
             branches: None,
+            tags: None,
             page: None,
             toast: Toast::new().ttl(TOAST_TTL),
             reading: false,
@@ -385,6 +462,7 @@ impl<'a> App<'a> {
             sweeping: false,
             syncing: false,
             cloning: false,
+            fetching: false,
             tally: Tally::default(),
             base: config,
             pending: None,
@@ -704,6 +782,81 @@ impl<'a> App<'a> {
         }
     }
 
+    /// The tags of the cursor's project are asked for.
+    fn list_tags(&mut self) -> Action<'a> {
+        let Some(report) = self.selected() else { return Action::None };
+        let project: &'a Project = report.project();
+        match report.standing() {
+            Some(_) => Action::Tags(project),
+            None => {
+                self.toast.info(format!("{}: no repository here to have tags", project.name));
+                Action::None
+            }
+        }
+    }
+
+    /**
+    Put the tags of `project` up, or say why there are none. The jobs
+    that ask its remotes which of them they have are returned, to be
+    run: none while something else is under way.
+    */
+    pub fn show_tags(&mut self, project: &'a Project, listed: Result<Vec<tag::Listed>>) -> Vec<Job<'a>> {
+        let listed: Vec<tag::Listed> = match listed {
+            Ok(listed) => listed,
+            Err(e) => {
+                self.toast.error("the tags could not be listed (L: the log says why)");
+                self.log.error(format!("{}: {e:#}", project.name));
+                return Vec::new();
+            }
+        };
+        let found: &[RemoteInfo] = self.report_of(&project.name).map_or(&[], |report| report.item.checkout.remotes());
+        let remotes: Vec<(String, String)> =
+            found.iter().filter(|remote| remote.role != Role::Ignore).map(|remote| (remote.name.clone(), remote.url.clone())).collect();
+        let list = TagList { project, listed, remotes, there: HashMap::new(), scroll: Scroll::new(), pushing: None };
+        let asks: Vec<Job<'a>> = match self.sweeping {
+            true => {
+                self.toast.info("c asks the remotes which tags they have, once what is under way is over");
+                Vec::new()
+            }
+            false => list.asks(),
+        };
+        self.tags = Some(list);
+        asks
+    }
+
+    /// A key while the tags are up.
+    fn tags_key(&mut self, key: KeyEvent) -> Action<'a> {
+        let Some(mut list) = self.tags.take() else { return Action::None };
+        // the list stays up: what the remotes say after a push is shown in it
+        if let Some(jobs) = list.pushing.take() {
+            self.tags = Some(list);
+            return match key.code {
+                KeyCode::Enter | KeyCode::Char('y') => self.fetch(jobs),
+                _ => Action::None,
+            };
+        }
+        let mut action: Action<'a> = Action::None;
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q' | 'T') => return Action::None,
+            KeyCode::Char('c') => match list.asks() {
+                asks if asks.is_empty() => self.toast.info(format!("{}: no remote to ask", list.project.name)),
+                asks => action = self.fetch(asks),
+            },
+            KeyCode::Char('p') => match list.pushes() {
+                pushes if !pushes.is_empty() => list.pushing = Some(pushes),
+                _ if list.remotes.iter().any(|(remote, _)| !list.there.contains_key(remote)) => {
+                    self.toast.info("not every remote has said which tags it has: c asks them")
+                }
+                _ => self.toast.info(format!("{}: no remote lacks a tag that is here", list.project.name)),
+            },
+            KeyCode::Char('j') => _ = list.scroll.by(1),
+            KeyCode::Char('k') => _ = list.scroll.by(-1),
+            _ => _ = list.scroll.key(key),
+        }
+        self.tags = Some(list);
+        action
+    }
+
     /// Put the branches of `project` up, the cursor on the one checked out, or say why there are none.
     pub fn show_branches(&mut self, project: &'a Project, listed: Result<Vec<Listed>>) {
         match listed {
@@ -839,6 +992,9 @@ impl<'a> App<'a> {
         if self.branches.is_some() {
             return self.branches_key(key);
         }
+        if self.tags.is_some() {
+            return self.tags_key(key);
+        }
         if self.dialog.is_some() {
             return self.dialog_key(key);
         }
@@ -888,6 +1044,7 @@ impl<'a> App<'a> {
             }
             KeyCode::Char('?') | KeyCode::F(1) => self.help = Some(Scroll::new()),
             KeyCode::Char('b') => return self.list_branches(),
+            KeyCode::Char('T') => return self.list_tags(),
             KeyCode::Char('e') => self.edit_selected(),
             KeyCode::Char('A') => self.add_project(),
             KeyCode::Char('G') => {
@@ -1020,7 +1177,13 @@ impl<'a> App<'a> {
         }
         self.begin(false);
         self.tally.jobs = jobs.len();
-        self.log.info(format!("fetching {}", remotes(jobs.len())));
+        let of: String = remotes(jobs.len());
+        self.log.info(match jobs.first().map(|job| &job.op) {
+            Some(Op::Tags) => format!("asking {of} for the tags there"),
+            Some(Op::PushTags(_)) => format!("pushing tags to {of}"),
+            _ => format!("fetching {of}"),
+        });
+        self.fetching = jobs.iter().all(|job| job.op == Op::Fetch);
     }
 
     /// The sync of `errand` begins.
@@ -1039,6 +1202,7 @@ impl<'a> App<'a> {
         self.sweeping = true;
         self.syncing = syncing;
         self.cloning = false;
+        self.fetching = false;
         self.called_off = false;
         self.tally = Tally::default();
     }
@@ -1079,6 +1243,7 @@ impl<'a> App<'a> {
                         self.tally.cloned += 1;
                         self.log.info(format!("{project}: cloned from {remote}"));
                     }
+                    (JobState::Done(_), Kind::Tags) => self.tally.asked += 1,
                     (JobState::Failed(why), _) => {
                         self.tally.failed += 1;
                         self.log.error(format!("{project}/{remote}: {kind} failed: {why}"));
@@ -1110,6 +1275,12 @@ impl<'a> App<'a> {
                     self.arrange();
                 }
             }
+            Event::Tags { project, remote, there } => {
+                self.log.info(format!("{project}/{remote}: has {} tags", there.len()));
+                if let Some(list) = self.tags.as_mut().filter(|list| list.project.name == project) {
+                    list.there.insert(remote, there);
+                }
+            }
             Event::Note(note) => self.log.warn(note),
             Event::Finished => self.end_sweep(),
         }
@@ -1123,6 +1294,7 @@ impl<'a> App<'a> {
         let counted = [
             (tally.cloned, "cloned"),
             (tally.fetched, "fetched"),
+            (tally.asked, "asked for their tags"),
             (tally.moved, "updated here"),
             (tally.pushed, "pushed"),
             (failed, "failed"),
@@ -1130,7 +1302,7 @@ impl<'a> App<'a> {
             (tally.skipped, "passed over"),
         ];
         // a fetch says how many it fetched though that is none
-        let said = |(n, word): &(usize, &str)| *n > 0 || (!self.syncing && !self.cloning && *word == "fetched");
+        let said = |(n, word): &(usize, &str)| *n > 0 || (self.fetching && *word == "fetched");
         let parts: Vec<String> = counted.iter().filter(|part| said(part)).map(|(n, word)| format!("{n} {word}")).collect();
         let mut word: String = if parts.is_empty() { "nothing was to be done".to_string() } else { parts.join(", ") };
         let stranded: usize = self.survey.reports.iter().filter(|report| self.stranded(report)).count();
@@ -2645,6 +2817,42 @@ mod tests {
         _ = press(&mut app, KeyCode::End);
         assert_eq!(on(&app), "epsilon");
         assert_eq!(press(&mut app, KeyCode::Char('b')), Action::None);
+    }
+
+    #[test]
+    fn the_tags_a_remote_lacks_are_pushed_when_that_is_agreed_to() {
+        let config = fake::config();
+        let state = State::default();
+        let mut app = App::new(&config, fake::survey(&config), &state);
+        let Action::Tags(project) = press(&mut app, KeyCode::Char('T')) else { panic!("no tags asked for") };
+        assert_eq!(project.name, "gamma");
+        let tagged = |name: &str, id: &str| tag::Listed { name: name.to_string(), id: id.to_string(), made: 0, subject: String::new() };
+        let asks = app.show_tags(project, Ok(vec![tagged("v2", "2"), tagged("v1", "1")]));
+        assert_eq!(asks.iter().map(|job| (job.remote.as_str(), &job.op)).collect::<Vec<_>>(), [("origin", &Op::Tags)]);
+
+        // nothing is pushed on a guess
+        assert_eq!(press(&mut app, KeyCode::Char('p')), Action::None);
+        assert!(app.toast.get().unwrap().1.contains("c asks them"));
+        let there = |tags: &[(&str, &str)]| -> There { tags.iter().map(|(name, id)| (name.to_string(), id.to_string())).collect() };
+        app.sweep_event(Event::Tags { project: "gamma", remote: "origin".to_string(), there: there(&[("v1", "1"), ("old", "0")]) });
+        let list = app.tags.as_ref().unwrap();
+        assert_eq!(list.lacking("origin"), ["v2"]);
+        assert_eq!(list.elsewhere(), [("old", vec!["origin"])]);
+
+        assert_eq!(press(&mut app, KeyCode::Char('p')), Action::None);
+        assert!(app.tags.as_ref().unwrap().pushing.is_some(), "asked first");
+        assert_eq!(press(&mut app, KeyCode::Esc), Action::None);
+        assert!(app.tags.as_ref().is_some_and(|list| list.pushing.is_none()), "not now, and the list stays");
+        _ = press(&mut app, KeyCode::Char('p'));
+        let Action::Fetch(pushes) = press(&mut app, KeyCode::Enter) else { panic!("nothing pushed") };
+        assert_eq!(pushes.iter().map(|job| (job.remote.as_str(), &job.op)).collect::<Vec<_>>(), [("origin", &Op::PushTags(vec!["v2".to_string()]))]);
+
+        // one the remote has as something else is not pushed over it
+        app.sweep_event(Event::Tags { project: "gamma", remote: "origin".to_string(), there: there(&[("v1", "1"), ("v2", "x")]) });
+        assert_eq!(press(&mut app, KeyCode::Char('p')), Action::None);
+        assert!(app.toast.get().unwrap().1.contains("no remote lacks a tag"));
+        assert_eq!(press(&mut app, KeyCode::Esc), Action::None);
+        assert!(app.tags.is_none());
     }
 
     #[test]

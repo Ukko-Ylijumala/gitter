@@ -346,7 +346,7 @@ fn told(config: &Config, tally: &Mutex<Tally>, event: Event) {
             println!("{}: left: {left}", left.project.name);
         }
         Event::Note(note) => eprintln!("warning: {note}"),
-        Event::Host { .. } | Event::Job { .. } | Event::Read(_) | Event::Finished => {}
+        Event::Host { .. } | Event::Job { .. } | Event::Read(_) | Event::Tags { .. } | Event::Finished => {}
     }
 }
 

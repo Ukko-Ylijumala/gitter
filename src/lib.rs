@@ -31,6 +31,7 @@ pub mod state;
 pub mod status;
 pub mod sweep;
 pub mod sync;
+pub mod tag;
 pub mod tui;
 
 #[cfg(test)]

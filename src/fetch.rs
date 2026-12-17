@@ -26,6 +26,7 @@ use crate::{
 
 const GIT: &str = "git";
 const HEADS: &str = "refs/heads/";
+const TAGS: &str = "refs/tags/";
 /// What a clone that was begun has at its place.
 const GIT_DIR: &str = ".git";
 /// In what git writes of a push: a ref the remote would not take.
@@ -154,6 +155,33 @@ pub fn push(dir: &Path, remote: &str, refs: &[Refspec], limits: Limits) -> Fetch
     let mut command: Command = remote_git(dir, limits);
     command.args(["push", remote]);
     command.args(refs.iter().map(|spec| format!("{HEADS}{}:{HEADS}{}", spec.branch, spec.theirs)));
+    ended(command, limits)
+}
+
+/**
+Ask `remote` which tags it has, for the repository at `dir`: what it
+wrote of them, to be [read](crate::tag::read_remote), or how the asking
+ended instead.
+*/
+pub fn tags(dir: &Path, remote: &str, limits: Limits) -> Result<String, Fetched> {
+    let mut command: Command = remote_git(dir, limits);
+    command.args(["ls-remote", "--tags", "--refs", remote]);
+    match run(detached(&mut command), limits.timeout, limits.stop) {
+        Ok(done) if done.success() => Ok(done.stdout),
+        Ok(done) => Err(classify(&done)),
+        Err(e) => Err(Fetched::Failed(format!("cannot run {GIT}: {e}"))),
+    }
+}
+
+/**
+Push the tags `names` of the repository at `dir` to `remote`, without
+force: one the remote has as something else fails, and is left as the
+remote has it.
+*/
+pub fn push_tags(dir: &Path, remote: &str, names: &[String], limits: Limits) -> Fetched {
+    let mut command: Command = remote_git(dir, limits);
+    command.args(["push", remote]);
+    command.args(names.iter().map(|name| format!("{TAGS}{name}:{TAGS}{name}")));
     ended(command, limits)
 }
 

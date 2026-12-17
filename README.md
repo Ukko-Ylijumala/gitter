@@ -122,6 +122,7 @@ read again every half a minute, and on `r`.
 | `P` | push every project listed everywhere |
 | `c` | clone the project, when it is not on this machine |
 | `C` | clone every project listed that is not on this machine |
+| `T` | the project's tags, and which of them each remote has, asked of the remotes then: `p` pushes the ones a remote lacks, once that is agreed to |
 | `b` | the project's branches, its own and those only a remote has: Enter switches to one, `n` makes a new one from what is checked out |
 | `e` | change the project: its name, its group, whether it is hidden, its remotes (in its repository too, if it is on this machine) |
 | `A` | add a project: from a directory here that is in a repository, or from the URL of one to clone |

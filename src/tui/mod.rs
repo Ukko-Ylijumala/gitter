@@ -42,6 +42,7 @@ use crate::{
     ssh::Ask,
     state::State,
     sweep::{Event, Sweeper},
+    tag,
 };
 
 /// The longest the loop waits before a frame: the ages shown move on.
@@ -200,6 +201,15 @@ pub fn run(base: &Config, state: &State, state_error: Option<String>, no_prompt:
                         Action::Switch(project, target) => {
                             app.switched(project, &target, branch::switch(&project.path, &target));
                             outdated = true;
+                        }
+                        Action::Tags(project) => {
+                            // what its remotes have of them is asked for at once
+                            let asks = app.show_tags(project, tag::list(&project.path));
+                            if !asks.is_empty() {
+                                app.begin_sweep(&asks);
+                                let (tell, sweeper, config) = (tell(), &sweeper, app.config);
+                                scope.spawn(move || sweeper.run(config, asks, &tell));
+                            }
                         }
                         Action::Edit(change) => {
                             let made: Result<()> = change.make(base).map(|new| {

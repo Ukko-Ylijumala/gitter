@@ -36,7 +36,7 @@ use strum::Display;
 
 use crate::{
     config::{Config, Project, Role},
-    fetch::{Fetched, Limits, Refspec, clone, fetch, push},
+    fetch::{Fetched, Limits, Refspec, clone, fetch, push, push_tags, tags},
     git::git,
     giturl::{RemoteUrl, Transport},
     net::{Endpoint, reach},
@@ -45,6 +45,7 @@ use crate::{
     ssh::{Agent, Ask, Auth, Target, check, unlock},
     state::State,
     sync::{Act, Left, Plan, Step, Want, integrate, plan},
+    tag::{There, read_remote},
 };
 
 /// How long the user gets to answer what ssh asks.
@@ -62,6 +63,10 @@ pub enum Op {
     Push(Vec<Refspec>),
     /// Clone the project from it, and give the clone these other remotes: name and URL.
     Clone(Vec<(String, String)>),
+    /// Ask it which tags it has.
+    Tags,
+    /// Push these tags, and ask it which it has then.
+    PushTags(Vec<String>),
 }
 
 /// Which of them a job is, for whoever counts them.
@@ -71,6 +76,8 @@ pub enum Kind {
     Fetch,
     Push,
     Clone,
+    /// Asked which tags it has.
+    Tags,
 }
 
 /// Why a project is not cloned.
@@ -152,6 +159,8 @@ pub enum Event<'a> {
     Left(Left<'a>),
     /// A project read again after something of it changed.
     Read(Box<Report<'a>>),
+    /// The tags a remote said it has.
+    Tags { project: &'a str, remote: String, there: There },
     /// Something to tell the user that is none of the above.
     Note(String),
     /// The sweep is over.
@@ -193,6 +202,8 @@ impl Op {
             Self::Fetch => Kind::Fetch,
             Self::Push(_) => Kind::Push,
             Self::Clone(_) => Kind::Clone,
+            Self::Tags => Kind::Tags,
+            Self::PushTags(_) => Kind::Push,
         }
     }
 }
@@ -399,7 +410,7 @@ impl<'s> Sweeper<'s> {
     fn routes<'a>(&self, config: &'a Config, jobs: Vec<Job<'a>>, emit: &(dyn Fn(Event<'a>) + Sync)) {
         let mut run = Run { config, emit, repos: HashMap::new() };
         let mut routes: BTreeMap<Route, Vec<Job>> = BTreeMap::new();
-        let fetching: bool = jobs.iter().any(|job| !matches!(job.op, Op::Push(_)));
+        let fetching: bool = jobs.iter().any(|job| matches!(job.op, Op::Fetch | Op::Clone(_)));
         for job in jobs {
             run.tell(&job, JobState::Queued);
             run.repos.entry(&job.project.name).or_default();
@@ -512,8 +523,8 @@ impl<'s> Sweeper<'s> {
         run.tell(&job, JobState::Running);
         let settings = &run.config.settings;
         let timeout: Duration = match job.op {
-            Op::Fetch => settings.fetch_timeout,
-            Op::Push(_) => settings.push_timeout,
+            Op::Fetch | Op::Tags => settings.fetch_timeout,
+            Op::Push(_) | Op::PushTags(_) => settings.push_timeout,
             Op::Clone(_) => settings.clone_timeout,
         };
         let limits = Limits { connect_timeout: settings.connect_timeout, timeout, agent: self.agent(), stop: Some(self.stop) };
@@ -531,19 +542,43 @@ impl<'s> Sweeper<'s> {
                 }
                 ended
             }
+            Op::Tags => self.tags_there(run, &job, limits),
+            Op::PushTags(names) => match push_tags(&project.path, &job.remote, names, limits) {
+                // what it has now is what it says, not what was sent
+                Fetched::Done(took) => match self.tags_there(run, &job, limits) {
+                    Fetched::Done(_) => Fetched::Done(took),
+                    other => other,
+                },
+                other => other,
+            },
         };
         match ended {
             Fetched::Done(branches) => {
-                if !matches!(job.op, Op::Push(_)) {
+                if matches!(job.op, Op::Fetch | Op::Clone(_)) {
                     self.state.record_fetch(&project.name, &job.remote, SystemTime::now());
                 }
                 run.tell(&job, JobState::Done(branches));
-                (run.emit)(Event::Read(Box::new(Report::of(run.config, project))));
+                if !matches!(job.op, Op::Tags | Op::PushTags(_)) {
+                    (run.emit)(Event::Read(Box::new(Report::of(run.config, project))));
+                }
             }
             Fetched::Denied => run.tell(&job, JobState::Failed("permission denied".to_string())),
             Fetched::Unreachable(why) | Fetched::Failed(why) => run.tell(&job, JobState::Failed(why)),
             Fetched::TimedOut => run.tell(&job, JobState::Failed(format!("no end after {} s", timeout.as_secs()))),
             Fetched::Stopped => run.tell(&job, JobState::Skipped(Skip::Stopped)),
+        }
+    }
+}
+
+impl Sweeper<'_> {
+    /// The remote of `job` asked which tags it has, and what it said told.
+    fn tags_there<'a>(&self, run: &Run<'a, '_>, job: &Job<'a>, limits: Limits) -> Fetched {
+        match tags(&job.project.path, &job.remote, limits) {
+            Ok(listed) => {
+                (run.emit)(Event::Tags { project: &job.project.name, remote: job.remote.clone(), there: read_remote(&listed) });
+                Fetched::Done(String::new())
+            }
+            Err(ended) => ended,
         }
     }
 }
@@ -590,6 +625,7 @@ mod tests {
                 Event::Did { project, what, failed } => format!("{project}: {what}: {failed:?}"),
                 Event::Left(left) => format!("{}: left: {left}", left.project.name),
                 Event::Read(report) => format!("read {}", report.project().name),
+                Event::Tags { project, remote, there } => format!("{project}/{remote}: {} tags", there.len()),
                 Event::Note(note) => format!("note {note}"),
                 Event::Finished => "finished".to_string(),
             };
@@ -617,6 +653,33 @@ mod tests {
             text.push_str(&format!("[project.{name}]\npath = \"{}\"\n", here.path().display()));
         }
         config_of(text)
+    }
+
+    #[test]
+    fn a_remote_says_which_tags_it_has_and_takes_the_ones_it_lacks() {
+        let rig = Rig::new();
+        rig.here.git(&["tag", "v1"]);
+        // not one with a message: git may be set to send those along with what they are of
+        rig.here.git(&["tag", "v2"]);
+        let (state, stop) = (State::default(), AtomicBool::new(false));
+        let url: String = rig.origin.path().display().to_string();
+        // what the origin said it has, each time it said
+        let said = |op: Op| -> Vec<Vec<String>> {
+            let seen: Mutex<Vec<Vec<String>>> = Mutex::new(Vec::new());
+            let job = Job { project: &rig.config.projects[0], remote: "origin".to_string(), url: url.clone(), op };
+            Sweeper::new(&state, None, None, &stop).run(&rig.config, vec![job], &|event| {
+                if let Event::Tags { there, .. } = event {
+                    let mut names: Vec<String> = there.into_keys().collect();
+                    names.sort_unstable();
+                    seen.lock().unwrap().push(names);
+                }
+            });
+            seen.into_inner().unwrap()
+        };
+        assert_eq!(said(Op::Tags), [Vec::<String>::new()]);
+        assert_eq!(said(Op::PushTags(vec!["v1".to_string()])), [["v1"]]);
+        assert_eq!(said(Op::PushTags(vec!["v2".to_string()])), [["v1", "v2"]]);
+        assert!(state.fetched("foo", "origin").is_none(), "nothing was fetched");
     }
 
     #[test]
