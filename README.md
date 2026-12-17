@@ -99,6 +99,7 @@ read again every half a minute, and on `r`.
 | --- | --- |
 | `↑` `↓` `j` `k`, `PgUp` `PgDn`, `Home` `End` | the project |
 | `←` `→` `h` `l` | the column; a host's column is the project's remote there |
+| `Ctrl-↑` `Ctrl-↓` | move the project a place up or down in the configuration, among those listed with it |
 | `Space` | mark the project, or take its mark away: `f` `y` `p` `c` `H` are then about the marked projects on the list |
 | `Backspace` | no project marked, and the cursor on no column |
 | `/` | filter: Enter keeps it, Esc drops it |
@@ -212,8 +213,10 @@ Two of them have names, for the two ends of a day on a machine:
 
 What `e` and `G` change is written to the configuration file, in whichever of
 its files each thing is written, and the rest of the file is left as it
-is: its comments, its layout, the order of what was not moved. A group
-is moved among the groups of its own file only.
+is: its comments, its layout, the order of what was not moved. So is
+the order `Ctrl-↑` and `Ctrl-↓` give the projects. A project or a group
+is moved among those of its own file only: the order is that of where
+each first appears, and a table is not carried from one file to another.
 
 `H` and `m` in the TUI hold a project and give a remote another role
 without writing to the configuration file: what they toggle is kept in

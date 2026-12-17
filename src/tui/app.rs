@@ -715,6 +715,10 @@ impl<'a> App<'a> {
             }
             FilterOutcome::Ignored => {}
         }
+        // with Ctrl the project goes where the cursor would
+        if key.modifiers == KeyModifiers::CONTROL && matches!(key.code, KeyCode::Up | KeyCode::Down) {
+            return self.move_selected(key.code == KeyCode::Up);
+        }
         if !(key.modifiers - KeyModifiers::SHIFT).is_empty() {
             return Action::None;
         }
@@ -1325,6 +1329,26 @@ impl<'a> App<'a> {
         Action::None
     }
 
+    /**
+    Move the cursor's project a place up or down in the configuration:
+    to the other side of the project listed above it or below it. Not
+    past a heading, since a group is not left by being moved.
+    */
+    fn move_selected(&mut self, up: bool) -> Action<'a> {
+        if self.sort.is_some() {
+            self.toast.info("sorted by a column: S lists in the order of the configuration, which is what a move changes");
+            return Action::None;
+        }
+        let (Some(at), Some(report)) = (self.grid.cursor.selected(), self.selected()) else { return Action::None };
+        let name: String = report.project().name.clone();
+        let beside: Option<&Row> = if up { at.checked_sub(1).and_then(|i| self.rows.get(i)) } else { self.rows.get(at + 1) };
+        let Some(other) = beside.and_then(|row| self.report(row)).map(|report| report.project().name.clone()) else {
+            self.toast.info(format!("{name} is the {} there", if up { "first" } else { "last" }));
+            return Action::None;
+        };
+        self.edit(Change::MoveProject { name, other, before: up })
+    }
+
     /// A change to the configuration files, unless something is under way that was begun with them as they are.
     fn edit(&mut self, change: Change) -> Action<'a> {
         match self.busy() {
@@ -1545,6 +1569,11 @@ mod tests {
 
     fn press<'a>(app: &mut App<'a>, code: KeyCode) -> Action<'a> {
         app.key(KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    /// A key with Ctrl held: what the cursor is on goes where the cursor would.
+    fn carry<'a>(app: &mut App<'a>, code: KeyCode) -> Action<'a> {
+        app.key(KeyEvent::new(code, KeyModifiers::CONTROL))
     }
 
     fn type_in(app: &mut App, text: &str) {
@@ -2213,9 +2242,8 @@ mod tests {
         assert_eq!(press(&mut app, KeyCode::Enter), Action::Edit(Change::RenameGroup { old: "tools".to_string(), new: "tools2".to_string() }));
         app.groups.as_mut().unwrap().on = Some("tools".to_string());
         let moved = Change::MoveGroup { name: "tools".to_string(), other: "libs".to_string(), before: false, order: vec!["tools".to_string(), "libs".to_string()] };
-        let carry = |app: &mut App<'_>, code: KeyCode| app.key(KeyEvent::new(code, KeyModifiers::CONTROL)) == Action::None;
-        assert_eq!(app.key(KeyEvent::new(KeyCode::Down, KeyModifiers::CONTROL)), Action::Edit(moved));
-        assert!(carry(&mut app, KeyCode::Up), "the first goes no further up");
+        assert_eq!(carry(&mut app, KeyCode::Down), Action::Edit(moved));
+        assert_eq!(carry(&mut app, KeyCode::Up), Action::None, "the first goes no further up");
         // only an empty one is removed
         assert_eq!(press(&mut app, KeyCode::Char('x')), Action::None);
         assert!(app.toast.get().unwrap().1.contains("only an empty group"));
@@ -2262,6 +2290,28 @@ mod tests {
         assert_eq!(app.editing.as_ref().unwrap().form.error(), Some("there is a project beta already"));
         _ = press(&mut app, KeyCode::Esc);
         assert!(app.editing.is_none());
+    }
+
+    #[test]
+    fn a_project_is_moved_a_place_among_those_listed_with_it() {
+        let config = fake::config();
+        let state = State::default();
+        let mut app = App::new(&config, fake::survey(&config), &state);
+        let moved = |name: &str, other: &str, before: bool| Action::Edit(Change::MoveProject { name: name.to_string(), other: other.to_string(), before });
+        // gamma is in no group, and alone there: a heading is not passed
+        assert_eq!(carry(&mut app, KeyCode::Down), Action::None);
+        assert_eq!(app.toast.get().unwrap().1, "gamma is the last there");
+        _ = press(&mut app, KeyCode::Down);
+        assert_eq!(on(&app), "alpha");
+        assert_eq!(carry(&mut app, KeyCode::Up), Action::None, "the first of its group");
+        assert_eq!(carry(&mut app, KeyCode::Down), moved("alpha", "beta", false));
+        _ = press(&mut app, KeyCode::Down);
+        assert_eq!(carry(&mut app, KeyCode::Up), moved("beta", "alpha", true));
+
+        // sorted by a column, the order shown is not the configuration's
+        _ = press(&mut app, KeyCode::Char('s'));
+        assert_eq!(carry(&mut app, KeyCode::Up), Action::None);
+        assert!(app.toast.get().unwrap().1.contains("sorted by a column"));
     }
 
     #[test]

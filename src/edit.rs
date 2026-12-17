@@ -76,6 +76,8 @@ pub enum Change {
     MoveGroup { name: String, other: String, before: bool, order: Vec<String> },
     /// A project's name, its group, its remotes: the remotes in its repository too, if it is on this machine.
     Project(ProjectEdit),
+    /// A project to stand before another or after it.
+    MoveProject { name: String, other: String, before: bool },
 }
 
 /// A remote of a project as its editor leaves it.
@@ -167,6 +169,10 @@ impl Change {
                 files.shift(Kind::Group, name, place)?;
             }
             Self::Project(edit) => edit.make(config, &mut files)?,
+            Self::MoveProject { name, other, before } => {
+                let place: Place = if *before { Place::Before(other) } else { Place::After(other) };
+                files.shift(Kind::Project, name, place)?;
+            }
         }
         files.save()
     }
@@ -179,6 +185,8 @@ impl Change {
             Self::RemoveGroup(name) => format!("group {name} removed"),
             Self::MoveGroup { name, other, before: true, .. } => format!("group {name} moved before {other}"),
             Self::MoveGroup { name, other, before: false, .. } => format!("group {name} moved after {other}"),
+            Self::MoveProject { name, other, before: true } => format!("{name} moved before {other}"),
+            Self::MoveProject { name, other, before: false } => format!("{name} moved after {other}"),
             Self::Project(edit) => match &edit.rename {
                 Some(new) => format!("{} changed, and is now {new}", edit.project),
                 None => format!("{} changed", edit.project),

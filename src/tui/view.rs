@@ -113,6 +113,8 @@ static HELP: &str = "\
  ← →  h l        the column: a host's is its remote
  PgUp PgDn       a page
  Home End        the first, the last
+ Ctrl-↑ Ctrl-↓   move the project a place up or down among those listed with it: in the configuration file,
+                   whose order it is. Not while sorted by a column, and not out of its group
  Space           mark the project, or take its mark away: f y p c H are then about the marked ones on the list
  Backspace       no project marked, and the cursor on no column
 
