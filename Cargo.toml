@@ -1,6 +1,6 @@
 [package]
 name = "gitter"
-version = "0.2.2"
+version = "0.2.3"
 authors = ["Mikko Tanner"]
 description = "TUI for keeping many git projects in sync with each of their remotes"
 readme = "README.md"
